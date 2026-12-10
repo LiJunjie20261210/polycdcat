@@ -17,8 +17,11 @@ permissions:
   contents: read
 
 concurrency:
+  # Do not cancel an in-flight run: the Ubuntu R-devel job needs ~40 minutes
+  # to compile its dependencies from source, and cancelling it means waiting
+  # all over again.
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   R-CMD-check:
@@ -30,7 +33,10 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - {os: macos-latest,   r: 'release'}
+          # macos-13 is an Intel x86_64 runner. macos-latest currently points at
+          # macos-14 (Apple Silicon), whose queue on free plans regularly times
+          # out after ~15 minutes; macos-13 is usually easier to obtain.
+          - {os: macos-13,       r: 'release'}
           - {os: windows-latest, r: 'release'}
           - {os: ubuntu-latest,  r: 'devel', http-user-agent: 'release'}
           - {os: ubuntu-latest,  r: 'release'}
