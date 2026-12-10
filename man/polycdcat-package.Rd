@@ -16,6 +16,14 @@
 Four modules share the pattern row order of \code{cdcat_patterns()} and do not call one another.
 Parameter estimation and data simulation are delegated to the \code{GDINA} package.
 }
+\seealso{
+Useful links:
+\itemize{
+  \item \url{https://github.com/LiJunjie20261210/polycdcat}
+  \item Report bugs at \url{https://github.com/LiJunjie20261210/polycdcat/issues}
+}
+
+}
 \author{
 \strong{Maintainer}: Junjie Li \email{solo-junjie@qq.com}
 
