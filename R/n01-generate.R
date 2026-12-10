@@ -130,8 +130,8 @@
 #' therefore \eqn{n_j \sim \mathrm{Binomial}(K, p)} truncated at 1, with
 #' \deqn{E[n_j] = \frac{Kp}{1 - (1-p)^K},}
 #' and the number of single-attribute items grows sharply as `p` falls: at
-#' \eqn{K = 5}, \eqn{p = 0.2} about 70\% of the items measure one attribute,
-#' against \eqn{K/J} for the count design. Use \eqn{p \approx 0.45} at
+#' \eqn{K = 5}, \eqn{p = 0.2} about 61\% of the items measure one attribute,
+#' against \eqn{K/J} for the count design. Use \eqn{p \approx 0.42} at
 #' \eqn{K = 5} to reproduce the density of the default count design. The
 #' identity block is still pinned when `qid = TRUE`, so the start-up rules keep
 #' a guaranteed single-attribute item per attribute.
@@ -212,7 +212,7 @@
 #' colSums(P)                   # every attribute is still measured
 #' attr(P, "n_fallback")        # 0: no item needed the single-attribute fallback
 #' ## a larger p_attr brings the density back towards the count design
-#' table(rowSums(n01_gen_Q(K = 5, J = 300, p_attr = 0.45, seed = 9)))
+#' table(rowSums(n01_gen_Q(K = 5, J = 300, p_attr = 0.42, seed = 9)))
 #'
 #' \donttest{
 #' ## ---- 4) a bank-sized design
