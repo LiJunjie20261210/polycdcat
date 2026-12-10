@@ -1,0 +1,45 @@
+Package: polycdcat
+Type: Package
+Title: Polytomous Cognitive Diagnostic Computerized Adaptive Testing Toolkit
+Version: 0.5.0
+Author: Junjie Li [aut, cre]
+Maintainer: Junjie Li <solo-junjie@qq.com>
+URL: https://github.com/LiJunjie20261210/polycdcat
+BugReports: https://github.com/LiJunjie20261210/polycdcat/issues
+Authors@R:
+    person("Junjie", "Li", role = c("aut", "cre"),
+           email = "solo-junjie@qq.com")
+Description: A modular toolkit for cognitive diagnostic computerized adaptive
+    testing (CD-CAT) with an emphasis on polytomous scoring. Two polytomous
+    modules form the core: ppoly, the parametric one following Gao, Wang, Cai
+    and Tu (2019, Journal of Classification), with category-level Q-matrices,
+    restricted and unrestricted attribute allocation, five item-selection
+    methods, MLE/MAP/EAP estimation and the usual test-level indices; and
+    npoly, the nonparametric one following the sequential GNPED formulation,
+    with distance-based classification (MD-NDI and GMD-NDI), optional
+    calibration of the within-class mixture weights, item quota control and
+    the same indices. For comparison the package also ships the two
+    dichotomous modules: p01 (KL, PWKL, MPWKL, GDI and the exposure-controlled
+    GDI family, with MAP/EAP/MLE estimation and six termination rules) and n01
+    (NPC and GNPC frameworks, eight item-selection methods, NDI-based
+    stopping). Each module has its own item bank class, functions and tests,
+    and the modules do not call each other. All four report the same 12 + K
+    test-level indices. Item calibration and data simulation are delegated to
+    the 'GDINA' package rather than reimplemented.
+License: GPL-3
+Encoding: UTF-8
+Language: en-US
+Depends:
+    R (>= 4.1)
+Imports:
+    GDINA (>= 2.9.4),
+    stats
+Suggests:
+    cdmTools,
+    knitr,
+    rmarkdown,
+    testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.1.1

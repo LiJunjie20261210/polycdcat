@@ -1,0 +1,26 @@
+# R build artifacts
+*.tar.gz
+*.zip
+*.Rcheck/
+.Rd2pdf*/
+*.pdf.new
+
+# Generated manuals (rebuild with tools/build-html-manual.R and R CMD Rd2pdf)
+polycdcat-manual.pdf
+polycdcat-manual.html
+
+# R session / history
+.Rhistory
+.RData
+.Rproj.user/
+.Ruserdata
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local temporary files
+.tmp/
+.tmp-*/
+Rplots.pdf

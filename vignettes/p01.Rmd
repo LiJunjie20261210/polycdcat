@@ -1,0 +1,176 @@
+---
+title: "p01: 01 Scoring x Parametric CD-CAT: Getting Started"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{p01: dichotomous (0/1) x parametric CD-CAT}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6,
+                      fig.height = 4)
+set.seed(2026)
+```
+
+## What this module does
+
+`cdcat` is organized as one package with four independent modules. This
+release implements the first one, the **01 scoring parametric** module; every
+public function starts with `p01_`.
+
+## 0. The order of things
+
+In real research the sequence is:
+
+```
+Collect responses -> fit item parameters -> import into a bank -> run CD-CAT
+```
+
+The generator in this package therefore takes **Q, the model and external
+parameters only** and **never reads a bank**; the bank is built from the same
+parameters, so the "true" bank and the simulated data agree without breaking
+the order of real research.
+
+## 1. The item bank
+
+The item bank is `Q` plus a `J x 2^K` matrix of correct-response
+probabilities, `p1`.
+
+```{r bank}
+library(polycdcat)
+
+Q  <- p01_gen_Q(K = 4, J = 40, seed = 1)
+gs <- cbind(g = runif(40, 0.05, 0.20), s = runif(40, 0.05, 0.20))
+bank <- p01_gen_bank(Q, model = "DINA", gs.parm = gs)
+bank
+```
+
+`p01_bank()` checks whether `p1` depends only on the attributes measured by
+each item -- the most common mistake when entering parameters by hand. In real
+research the parameters come from calibration, so the fitted results can be
+imported directly:
+
+```{r from-gdina, eval = FALSE}
+fit  <- GDINA::GDINA(dat, Q, model = "DINA", verbose = 0)
+bank <- p01_as_bank(fit)
+```
+
+## 2. Responses
+
+The responses are generated from external parameters, using the same `gs` as
+the item bank:
+
+```{r data}
+d <- p01_gen_data(Q, N = 60, model = "DINA", gs.parm = gs,
+                  att.dist = "uniform", seed = 2)
+dim(d$dat)
+head(d$attribute)
+```
+
+Switching to G-DINA, R-RUM, A-CDM and other models, or supplying `delta.parm`
+or `catprob.parm` instead, changes only the parameters, not the code:
+
+```{r other-model, eval = FALSE}
+d2 <- p01_gen_data(Q, N = 60, model = "RRUM", gs.parm = gs, seed = 2)
+d3 <- p01_gen_data(Q, N = 60, model = "DINA", seed = 2,
+                   delta.parm = d$fit$delta.parm)
+```
+
+::: {.callout-note}
+Models with intermediate parameters (G-DINA, A-CDM, LLM) draw those extra
+parameters at random through `gs.args` when only `gs.parm` is given, so **two
+calls with the same g/s can give different `p1`**. Supply `delta.parm` or
+`catprob.parm` for full reproducibility.
+
+The bank and the data must also come from the *same* model: a bank built with
+G-DINA against data generated under DINA makes the accuracy curve **decline**
+with test length, because the likelihood is misspecified.
+:::
+
+## 3. Run one condition
+
+```{r run}
+out <- p01_run(
+  bank, d$dat,
+  selection   = "PWKL",              # item selection, see p01_methods()
+  estimator   = "MAP",               # attribute estimation: MAP, EAP or MLE
+  termination = p01_stop_fixed(10),  # fixed length 10
+  start       = "random",            # random first item
+  truth       = d$attribute,
+  seed        = 3
+)
+summary(out)
+```
+
+`p01_indices()` gives the test-level indices:
+
+```{r indices}
+round(p01_indices(out), 3)
+```
+
+### 3.1 How accuracy grows with test length
+
+`p01_indices()` gives the final PMR / AMR only. For the value after 1, 2, ...
+items use `p01_precision_curve()`:
+
+```{r curve}
+cv <- p01_precision_curve(out)
+head(cv, 5)
+```
+
+With a fixed length every point uses all examinees (`n_at_length` equals N).
+With a variable length the lengths differ, so a given length uses only the
+examinees who reached **at least k items**, `n_at_length` decreases, and
+`n_end` is the number who stopped exactly at that length.
+
+```{r curve-var}
+out_dual2 <- p01_run(bank, d$dat, selection = "PWKL",
+                     termination = p01_stop_dual(se = 0.8, second = 0.1,
+                                                 max_length = 20),
+                     truth = d$attribute, seed = 3)
+p01_precision_curve(out_dual2)
+```
+
+## 4. Switch the selection method
+
+`p01_methods()` is the only method table, and the main loop dispatches on its
+method names:
+
+```{r methods}
+p01_methods()[, c("method", "family", "requires")]
+```
+
+`SWDGDI` and `CP_SWDGDI` require the researcher to supply a weight `W` for each
+attribute (its length must equal K):
+
+```{r swdgdi}
+post <- out$post[1, ]
+est  <- out$est[1, ]
+head(p01_sel_swdgdi(bank, post, est, NULL, LB = 3, W = c(1, 2, 3, 4)), 5)
+```
+
+## 5. Switch the termination rule
+
+```{r stop}
+out_dual <- p01_run(bank, d$dat, selection = "PWKL",
+                    termination = p01_stop_dual(se = 0.8, second = 0.1,
+                                                max_length = 20),
+                    seed = 3)
+summary(out_dual)$test_length
+```
+
+## 6. Inspect one selection
+
+```{r table}
+head(p01_index_table(bank, "PWKL", post = post, est = est), 5)
+```
+
+## Where to look next
+
+* `?p01_run` -- all arguments of the main loop
+* `?p01_gen_data` -- how to supply external parameters
+* `?p01_indices` -- index definitions (the TOR and chi-square versions)
+* `?p01_sel_swdgdi` -- attribute weights of the exposure family

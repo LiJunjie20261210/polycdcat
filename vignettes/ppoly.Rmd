@@ -1,0 +1,279 @@
+---
+title: "ppoly: Polytomous Scoring x Parametric CD-CAT Primer"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{ppoly: polytomous x parametric CD-CAT}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6,
+                      fig.height = 4)
+set.seed(2026)
+
+## suppress GDINA console output while fitting
+quiet_fit <- function(expr) {
+  invisible(utils::capture.output(res <- force(expr)))
+  res
+}
+```
+
+## What This Module Solves
+
+`p01` handles **0/1 scoring**: correct = 1, incorrect = 0.
+But in real tests a great many items are **polytomously scored**--constructed-response items are scored by step (0/1/2), and Likert items are scored by level.
+
+Polytomous scoring brings three new problems:
+
+1. **The model changes**: **seq-GDINA** is used, which requires a **Qc matrix** (multiple steps per item)
+2. **Ideal responses are no longer 0/1**: each pattern corresponds to a vector of scores
+3. **The item selection criterion must be rewritten**: KL must be summed over score categories
+
+This module implements the **5 parametric item selection methods** of Gao et al. (2019): KL, PWKL, HKL, MPWKL, and GDI.
+
+---
+
+## 1. Where the Data Comes From
+
+### 1.1 First Build the Qc Matrix
+
+**The Qc format has (K+2) columns**: item number, step number, then one column per attribute.
+**The number of rows = the sum of the steps across all items**, not the number of items.
+
+```{r qc}
+library(polycdcat)
+
+## 10 items, 3 attributes, 3 categories per item (0/1/2, i.e. 2 steps)
+Qc <- ppoly_gen_Qc(J = 10, K = 3, seed = 1)
+head(Qc, 6)
+```
+
+**Two types of Qc**:
+
+- `"restricted"` (default): each step measures at least 1 attribute, and **the attributes measured by different steps are distinct**
+- `"unrestricted"`: each step measures the same set of attributes
+
+```{r qc-modes}
+Qc_r <- ppoly_gen_Qc(J = 4, K = 3, mode = "restricted", seed = 2)
+Qc_u <- ppoly_gen_Qc(J = 4, K = 3, mode = "unrestricted", seed = 2)
+
+## restricted: the two steps of item 1 measure different attributes
+Qc_r[Qc_r[, 1] == 1, ]
+## unrestricted: the two steps of item 1 are identical
+Qc_u[Qc_u[, 1] == 1, ]
+```
+
+### 1.2 Both the Item Count and the Category Count Are Adjustable
+
+```{r ncat}
+## 8 items: 3 two-category + 3 three-category + 2 four-category
+Qc2 <- ppoly_gen_Qc(J = 8, K = 3, seed = 3,
+                    n_categories = c("2" = 3, "3" = 3, "4" = 2))
+table(Qc2[, 1])
+```
+
+`p_attr` controls the probability that an attribute is selected by a step (default 0.2):
+
+```{r pattr}
+sparse <- ppoly_gen_Qc(J = 50, K = 5, p_attr = 0.1, seed = 4)
+dense  <- ppoly_gen_Qc(J = 50, K = 5, p_attr = 0.4, seed = 4)
+c(sparse = mean(rowSums(sparse[, -(1:2)])),
+  dense  = mean(rowSums(dense[, -(1:2)])))
+```
+
+### 1.3 Generate Responses
+
+```{r gen}
+parms <- ppoly_make_parms(Qc, quality = "HD", seed = 5)
+d <- ppoly_gen_data(Qc, N = 200, model = "GDINA", catprob.parm = parms, seed = 5)
+dim(d$dat)        # 200 examinees x 10 items
+range(d$dat)      # 0..2
+```
+
+---
+
+## 2. How to Build a Bank
+
+The category probabilities of polytomous scoring form an **(m_j + 1) x 2^K tensor**, so `g/s` cannot be written out; **fitting is mandatory**.
+
+```{r fit}
+bank <- quiet_fit(ppoly_fit(d$dat, Qc, model = "GDINA"))
+bank
+```
+
+The bank stores four things:
+
+| Element | Structure | Meaning |
+|---|---|---|
+| `Qc` | `summ_j x (K+2)` | category-level Q |
+| `max_score` | length J | the maximum score `m_j` of each item |
+| `probs` | **list, length J** | the j-th element is the `(m_j+1) x 2^K` category probabilities |
+| `irp` | `J x 2^K` | ideal responses (computed by **seq-DINA**) |
+
+**Why `probs` is a list rather than a three-dimensional array**: the `m_j` of different items can differ; an array would have to be padded with NA, which makes indexing error-prone.
+
+```{r details}
+ppoly_bank_details(bank)
+```
+
+**Look at the ideal responses**: the IRP of item 1 differs between two patterns, which means it can distinguish them.
+
+```{r irp}
+bank$irp[1, ]
+```
+
+---
+
+## 3. How to Calibrate
+
+### 3.1 Using the Fitted Values
+
+The `ppoly_fit()` above has already estimated the parameters from the data. CAT administration uses exactly this set of `probs`.
+
+### 3.2 Importing from Outside
+
+If you have your own parameters (for example, the output of GDINA, or the true values given in a paper),
+you can construct a bank directly without going through `ppoly_fit()`:
+
+```{r external}
+## hand-build a bank: 2 items, 3 attributes, 3 categories per item
+Qc_manual <- rbind(c(1, 1, 1, 0, 0), c(1, 2, 0, 1, 0),
+                   c(2, 1, 0, 0, 1), c(2, 2, 0, 1, 1))
+p1 <- matrix(c(0.9, 0.1, 0.1, 0.1, 0.9, 0.1, 0.1, 0.1,   # score 0
+               0.1, 0.8, 0.1, 0.8, 0.1, 0.8, 0.1, 0.8,   # score 1
+               0.0, 0.1, 0.8, 0.1, 0.0, 0.1, 0.8, 0.1),  # score 2
+             nrow = 3, byrow = TRUE)
+bank_manual <- ppoly_bank(Qc_manual, list(p1, p1))
+bank_manual
+```
+
+---
+
+## 4. How to Administer
+
+```{r run}
+out <- ppoly_run(
+  bank, d$dat,
+  selection   = "PWKL",             # one of five methods, see ppoly_methods()
+  estimator   = "MLE",              # MLE / MAP / EAP
+  termination = ppoly_stop_fixed(6), # fixed length 6
+  truth       = d$attribute,
+  seed        = 7
+)
+out
+```
+
+### 4.1 The Five Item Selection Methods
+
+```{r methods}
+ppoly_methods()[, c("method", "family", "needs")]
+```
+
+Run them all once for comparison:
+
+```{r compare, results = "hide"}
+res <- lapply(ppoly_methods()$method, function(m) {
+  o <- ppoly_run(bank, d$dat, selection = m,
+                 termination = ppoly_stop_fixed(8),
+                 truth = d$attribute, seed = 8)
+  data.frame(method = m, pccr = ppoly_indices(o)[["PMR"]])
+})
+res <- do.call(rbind, res)
+```
+
+```{r compare-show}
+res[order(-res$pccr), ]
+```
+
+### 4.2 The Four Termination Rules
+
+```{r stops, results = "hide"}
+terms <- list(
+  "fixed 8"        = ppoly_stop_fixed(8),
+  "MDRM 0.8"      = ppoly_stop_mdrm(0.8, max_length = 15),
+  "DRDSM .8/.1"   = ppoly_stop_drdsm(0.8, 0.1, max_length = 15),
+  "NDBI .2/.5"    = ppoly_stop_ndbi(0.2, 0.5, max_length = 15)
+)
+lens <- vapply(terms, function(t) {
+  o <- ppoly_run(bank, d$dat, termination = t, seed = 9)
+  mean(o$test_length)
+}, numeric(1))
+```
+
+```{r stops-show}
+round(lens, 2)
+```
+
+### 4.3 Fixing the First Item
+
+When comparing methods, if the first item differs, early differences get mixed into the method differences.
+Set the first item of every method to the same batch:
+
+```{r first, results = "hide"}
+set.seed(10)
+first <- sample.int(bank$J, 200, replace = TRUE)
+o1 <- ppoly_run(bank, d$dat, selection = "KL", first_item = first,
+                termination = ppoly_stop_fixed(4), seed = 11)
+o2 <- ppoly_run(bank, d$dat, selection = "GDI", first_item = first,
+                termination = ppoly_stop_fixed(4), seed = 11)
+```
+
+```{r first-check}
+identical(vapply(o1$administered, `[`, integer(1), 1),
+          vapply(o2$administered, `[`, integer(1), 1))
+```
+
+---
+
+## 5. How to Read the Results
+
+### 5.1 Indices
+
+`ppoly_indices()` gives **12 + K** indices, with exactly the same names and meanings as in `p01`:
+
+```{r indices}
+idx <- ppoly_indices(out)
+round(idx, 4)
+```
+
+| Group | Indices |
+|---|---|
+| Size | `n`, `items` |
+| Test length | `test_length_mean`, `test_length_sd` |
+| Estimation accuracy | `PMR`, `AMR`, `ACCR1...ACCRk` |
+| Test security | `exposure_max`, `exposure_mean`, `over_02`, `unused_items`, `TOR`, `chi2` |
+
+### 5.2 Per-Examinee Results
+
+```{r df}
+df <- as.data.frame(out)
+head(df, 3)
+```
+
+### 5.3 Summary
+
+```{r summary}
+summary(out)
+```
+
+---
+
+## Two Known Biases
+
+Take care when comparing numbers across versions or across papers:
+
+1. **GDI must be squared**. The paper says GDI is the "**variance** of the success probability"; written literally,
+   `sum pi_c (A_c - A_bar)` would be identically 0.
+2. **The log numerator of MPWKL uses `alpha_d`** (not `alpha_hat`); otherwise it degenerates into KL.
+
+For more details see the formula notes.
+
+## What to Look at Next
+
+* `?ppoly_gen_Qc` ---- construction of Qc and its two hard constraints
+* `?ppoly_fit` ---- from data to bank
+* `?ppoly_methods` ---- the five methods
+* `?ppoly_indices` ---- the 12 + K indices

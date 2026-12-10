@@ -1,0 +1,17 @@
+## CITATION for the polycdcat package
+## Read by utils::citation("polycdcat"); keep the Version in DESCRIPTION in sync.
+
+bibentry(
+  bibtype = "Manual",
+  key     = "R-polycdcat",
+  title   = "polycdcat: A Toolkit for Cognitive Diagnostic Computerized Adaptive Testing",
+  author  = person(given = "Junjie", family = "Li", role = c("aut", "cre")),
+  year    = "2026",
+  note    = paste0("R package version ",
+                   as.character(utils::packageDescription("polycdcat", fields = "Version"))),
+  textVersion = paste0(
+    "Li, J. (2026). polycdcat: A toolkit for cognitive diagnostic computerized ",
+    "adaptive testing (R package version ",
+    as.character(utils::packageDescription("polycdcat", fields = "Version")),
+    ").")
+)

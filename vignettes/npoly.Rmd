@@ -1,0 +1,224 @@
+---
+title: "npoly: Polytomous Scoring x A Nonparametric CD-CAT Primer"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+vignette: >
+  %\VignetteIndexEntry{npoly: polytomous x nonparametric CD-CAT}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6,
+                      fig.height = 4)
+set.seed(2026)
+library(polycdcat)
+```
+
+# What problem does this module solve?
+
+When scores are polytomous (0/1/2/...) and you **do not want to assume a parametric model**, the `ppoly` approach (fitting item parameters, computing KL/WKL) does not apply. `npoly` takes another route:
+
+> It does not compute probabilities; it only compares how far a response is from the **ideal response** of each attribute pattern.
+
+Ideal responses have two references:
+
+| Reference | Symbol | Meaning | Needs calibration |
+|---|---|---|---|
+| Conjunctive | `eta^(c)`, `IRP` | The step counts as complete only if **all** attributes are mastered | no |
+| Weighted | `eta^(w)`, `esc` | Convex combination of `eta^(c)` and `eta^(d)` | yes |
+
+Item selection comes in two versions:
+
+- **MD-NDI** (Li, Zheng, Kang & Zeng, 2023): uses `eta^(c)` and needs no calibration;
+- **GMD-NDI**: uses `eta^(w)` and needs an independent calibration sample.
+
+Classification uniformly follows the seq-GNPED rule (minimum Euclidean distance).
+
+This vignette walks through the complete pipeline: **Qc -> data -> bank -> calibration -> administration -> indices**.
+
+# 1. The Qc matrix
+
+## 1.1 Default: restricted (steps do not overlap)
+
+```{r qc}
+Qc <- npoly_gen_Qc(J = 20, K = 4, p_attr = 0.4, seed = 1)
+head(Qc, 4)
+```
+
+Each row is one "category" (that is, one step); the first two columns are the item number and the category number. `restricted = TRUE` guarantees that **the steps of the same item do not overlap and each step uses at least 1 attribute**.
+
+This is exactly the form in Table 1 of the paper (41/8 - 33/8: borrowing / subtracting numerators / reducing fractions, with one attribute per step).
+
+```{r qc-check}
+## For one item's attribute columns, each column has at most one 1
+A <- Qc[, -(1:2)]
+per_item <- split(seq_len(nrow(Qc)), Qc[, 1])
+all(vapply(per_item, function(ii) all(colSums(A[ii, , drop = FALSE]) <= 1L),
+           logical(1)))
+```
+
+## 1.2 The number of categories can be specified per item
+
+```{r ncat}
+## The three forms are equivalent to "first 10 items 2 categories, last 10 items 3 categories"
+Qc2 <- npoly_gen_Qc(J = 20, K = 5, n_categories = c("1:10" = 2, "11:20" = 3),
+                    seed = 2)
+table(Qc2[, 1])
+```
+
+It also accepts `c(2, 2, 3, 3, ...)` (a vector of length J) and `c("2" = 10, "3" = 10)` (counts of items).
+
+# 2. Data
+
+```{r gen}
+cp <- lapply(seq_len(nrow(Qc)), function(s) {
+  Kj <- sum(Qc[s, -(1:2)])
+  seq(0.1, 0.9, length.out = 2^Kj)          # 2^Kj completion probabilities per step
+})
+d <- npoly_gen_data(Qc, N = 300, model = "GDINA", catprob.parm = cp, seed = 3)
+dim(d$dat)
+```
+
+`npoly_gen_data()` delegates to `GDINA::simGDINA(sequential = TRUE)`; the parameters are supplied externally (choose one of `gs.parm` / `delta.parm` / `catprob.parm`).
+
+# 3. The bank
+
+```{r bank}
+bank <- npoly_bank(Qc)
+bank
+```
+
+Only `Qc` is needed. `eta^(c)`, `eta^(d)`, `IRP` and the collapsed classes are all derived from `Qc`; **no data are required**.
+
+```{r bank-fields}
+## conjunctive ideal category response of item 1 (steps x patterns)
+bank$eta_c[[1]]
+## ideal scores
+bank$irp[1, ]
+```
+
+At this point `eta_w` / `esc` are both `NULL`: **not yet calibrated**. MD-NDI can be used directly, whereas GMD-NDI will raise an error.
+
+# 4. Calibration: obtaining eta^(w)
+
+```{r calib}
+## the calibration sample must be separate from the test sample
+d_cal  <- npoly_gen_data(Qc, N = 500, model = "GDINA", catprob.parm = cp, seed = 4)
+bank_c <- npoly_calibrate(d_cal$dat, Qc)
+bank_c$calibration[c("iterations", "converged", "at_one", "in_between")]
+```
+
+- `at_one`: proportion of cases with `w_hat = 1` (necessarily so on single-attribute steps, because `eta^(c) = eta^(d)`)
+- `in_between`: proportion of genuinely estimated intermediate values, **which is where GMD-NDI draws its information from**
+
+If `in_between` is close to 0, the bank contains almost no multi-attribute steps, and GMD degenerates to MD.
+
+# 5. Administration
+
+```{r run}
+set.seed(5); first <- sample.int(bank$J, 300, replace = TRUE)
+
+out_md <- npoly_run(bank_c, d$dat, "MD_NDI", npoly_stop_fixed(10),
+                    truth = d$attribute, first_item = first, seed = 6)
+out_gm <- npoly_run(bank_c, d$dat, "GMD_NDI", npoly_stop_fixed(10),
+                    truth = d$attribute, first_item = first, seed = 6)
+out_rd <- npoly_run(bank_c, d$dat, "RANDOM", npoly_stop_fixed(10),
+                    truth = d$attribute, first_item = first, seed = 6)
+
+rbind(MD = npoly_indices(out_md)[c("PMR", "AMR")],
+      GMD = npoly_indices(out_gm)[c("PMR", "AMR")],
+      RANDOM = npoly_indices(out_rd)[c("PMR", "AMR")])
+```
+
+# 6. Indices and curves
+
+```{r indices}
+npoly_indices(out_md)
+```
+
+```{r curve}
+cv <- npoly_precision_curve(out_md)
+head(cv, 3)
+```
+
+```{r curve-plot, fig.height = 3.6}
+plot(cv$test_length, cv$PMR, type = "b", pch = 19,
+     xlab = "test length", ylab = "PMR / AMR", ylim = c(0, 1))
+lines(cv$test_length, cv$AMR, type = "b", pch = 17, lty = 2)
+legend("bottomright", c("PMR", "AMR"), pch = c(19, 17), lty = c(1, 2))
+```
+
+Accuracy at the score level is matched to the method:
+
+```{r score}
+npoly_score_accuracy(out_md)   # MD uses the IRP
+npoly_score_accuracy(out_gm)   # GMD uses esc
+```
+
+# 7. Quotas: controlling how many items of each category are administered at fixed length
+
+```{r quota}
+q <- c("3" = 10)                      # the bank is all 3-category items
+out_q <- npoly_run(bank_c, d$dat, "MD_NDI", npoly_stop_fixed(sum(q)),
+                   quota = q, truth = d$attribute, first_item = first, seed = 7)
+range(out_q$test_length)
+```
+
+`sum(quota)` must equal the fixed length; the quota actually used by each person is recorded in `out$quota_used`.
+
+# 8. Two naming schemes, do not mix them up
+
+When reading the code you will encounter two **orthogonal** parameters:
+
+| Parameter | Values | Controls |
+|---|---|---|
+| `frame` / `estimate_frame` | `"ed"` / `"ged"` | which reference quantity is used |
+| `level` / `dist_level` | `"score"` / `"category"` | at which level the comparison is made |
+
+Four combinations:
+
+| `frame` | `level` | Distance | Typical use |
+|---|---|---|---|
+| `ed` | `score` | `\|X - IRP\|` | MD-NDI (the MDD from paper 2) |
+| `ed` | `category` | `\|y - eta^(c)\|` | uncalibrated version of Equation (15) |
+| `ged` | `score` | `\|X - esc\|` | **GMD-NDI default** |
+| `ged` | `category` | `\|y - eta^(w)\|` | seq-GNPED version |
+
+Under `ed` the two levels are **identical** (`eta^(c)` takes only 0/1 and is monotone); only under `ged` do they differ.
+
+Three things -- **distance, weights, pattern estimate** -- must use the same `level`:
+
+```{r same-level}
+adm <- 1:5; rsp <- rep(1L, 5)
+d1 <- npoly_distance(bank_c, rsp, adm, frame = "ged", level = "score")
+w1 <- npoly_post(bank_c, rsp, adm, frame = "ged", level = "score")
+e1 <- npoly_estimate(bank_c, rsp, adm, frame = "ged", level = "score",
+                     ties = "first")
+## weights = softmax(distance)
+isTRUE(all.equal(unname(w1), unname(npoly_weights(d1))))
+## estimate = the pattern with the smallest distance
+identical(as.integer(e1), as.integer(bank_c$patterns[which.min(d1), ]))
+```
+
+# 9. A few conventions to remember
+
+1. **The calibration sample must be independent.** Calibrating with the administration sample itself is information leakage.
+2. **`npoly_scenarios(m)` always returns 3 scenarios** (full score / any score / half),
+   which coincide when `m` is small; deduplicate when summing, otherwise items with `m = 1` are counted 3 times.
+3. **Ties must be broken at random.** With few items ties are very common (about 37% at L=10), and always taking the first one biases the estimate downward systematically. The default is `ties = "random"`, and `npoly_run(seed =)` guarantees reproducibility.
+4. **`quota` is only for fixed length**, and `sum(quota)` must equal the fixed length.
+5. **`GMD_NDI` requires calibration**; without calibration it raises an explicit error and does not silently degenerate.
+
+# 10. How to run the full acceptance checks
+
+```r
+## coverage: every exported function and main branch
+source("scripts/coverage-npoly.R")
+
+## all combinations + boundaries + numerics + consistency
+source("scripts/acceptance-npoly.R")
+```
+
+See the npoly reproduction report and the development notes for results and known limitations.
