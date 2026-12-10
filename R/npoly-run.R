@@ -5,7 +5,14 @@
 #   1. item 1 is random (or fixed by `first_item`)
 #   2. classify -> compute the selection index -> take the maximum -> administer
 #
+# Two invariants hold throughout the loop and explain most of its shape:
+#   * `used` and `resp` grow together, so position l of the two vectors is the
+#     l-th administered item and length(used) is the current test length;
+#   * the pattern is re-estimated at the top of every step, so `est[i, ]` and
+#     the last hit column always describe exactly the answered items.
 #
+# This file also holds the result methods (print, summary, as.data.frame) and
+# the quota validator; the loop itself is the only place that draws items.
 # =============================================================================
 
 
@@ -345,28 +352,43 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
                       seed = NULL, curve = TRUE,
                       estimate_frame = c("auto", "ed", "ged"),
                       dist_level = c("score", "category")) {
+  ## ---- argument checks ----
+  ## Everything is validated before the first random draw, so a bad argument
+  ## fails fast instead of surfacing as an obscure error deep in the loop.
   if (!inherits(bank, "npoly_bank")) {
     .cdcat_abort("`bank` must be an npoly_bank.")
   }
   if (!inherits(termination, "npoly_stop")) {
     .cdcat_abort("`termination` must be created by npoly_stop_*().")
   }
+  ## Normalise the settings once so the loop only compares canonical strings:
+  ## methods are registered in upper case, and match.arg() resolves partial
+  ## matches for the frame and level arguments.
   selection      <- toupper(selection)
   estimate_frame <- match.arg(estimate_frame)
   dist_level     <- match.arg(dist_level)
+  ## The registry is the single source of truth for valid methods; checking
+  ## against it keeps the run in sync with npoly_index().
   tab <- npoly_methods()
   if (!selection %in% tab$method) {
     .cdcat_abort("Unknown item selection method `", selection, "`.")
   }
+  ## `data` is the full N x J response matrix, not just the columns that will
+  ## be administered; the validator enforces the shape and the per-item maximum.
   data <- .npoly_check_dat(data, bank)
+  ## N is fixed here: every result matrix below has one row per examinee.
   N <- nrow(data)
 
+  ## `truth` is only a yardstick for the hit records and the test indices; it
+  ## never enters classification or selection, so only its shape is checked.
   if (!is.null(truth)) {
     truth <- as.matrix(truth)
     if (nrow(truth) != N || ncol(truth) != bank$K) {
       .cdcat_abort("`truth` must be an N x K matrix.")
     }
   }
+  ## `first_item` is validated once and stored as integer, so the loop can
+  ## index it directly; NA and out-of-range values are rejected here.
   if (!is.null(first_item) && length(first_item) != N) {
     .cdcat_abort("`first_item` must have length N.")
   }
@@ -376,9 +398,14 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
       .cdcat_abort("`first_item` must lie within 1..", bank$J, ".")
     }
   }
+  ## Seeding happens before the timer starts: the recorded time is the run
+  ## itself, while the seed covers random first items and random tie breaks.
   if (!is.null(seed)) set.seed(seed)
   t_start <- Sys.time()
 
+  ## A fixed length above the bank size is a design error: the test could
+  ## never be completed. For an adaptive rule max_length is only a cap, so the
+  ## run warns and caps at J instead of refusing to start.
   if (identical(termination$type, "fixed") && termination$length > bank$J) {
     .cdcat_abort("Fixed length (", termination$length, ") exceeds the number of ",
                  "items in the bank (", bank$J, ").")
@@ -390,13 +417,23 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
   }
 
   ## ---- quota checks ----
+  ## An item's "category count" is its number of response categories, exactly
+  ## max_score + 1; quota names are these counts, never item indices.
   cat_of_item <- bank$max_score + 1L                 # number of categories per item
+  ## The validator returns NULL or a named integer vector; the ledger below
+  ## records the per-examinee consumption of that budget.
   quota <- .npoly_check_quota(quota, termination, cat_of_item, bank)
+  ## Ledger columns keep the quota's names, which is how an administered item
+  ## is charged to its category count later in the loop.
   quota_used_mat <- if (is.null(quota)) NULL else
     matrix(0L, N, length(quota), dimnames = list(NULL, names(quota)))
 
-  ## the first item must fall in a category covered by the quota, otherwise the quota table gains extra columns
+  ## A fixed first item must fall in a category covered by the quota, else the
+  ## ledger lookup below would create an unnamed column and the quota would no
+  ## longer describe the test.
   if (!is.null(quota) && !is.null(first_item)) {
+    ## Collect every offending category count at once, so one run reports all
+    ## bad first items rather than only the first.
     cl  <- as.character(cat_of_item[as.integer(first_item)])
     bad <- setdiff(unique(cl), names(quota))
     if (length(bad)) {
@@ -406,36 +443,58 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
     }
   }
 
-  ## ---- Reference frame for classification (seq-GNPED Eq. 15) ----
-  ## **decoupled** from the selection method: Eq. (15) is `alpha_hat = argmin ||y - eta^(w)||`,
-  ## so a calibrated bank should use eta^(w), whether selection is MD or GMD.
-  ## "auto": use gmd when eta_w exists, otherwise fall back to md (Eq. 15 then reduces to eta^(c)).
+  ## ---- reference frame for classification (seq-GNPED Eq. 15) ----
+  ## **decoupled** from the selection method: Eq. (15) is
+  ## `alpha_hat = argmin ||y - eta^(w)||`, so a calibrated bank should be
+  ## classified with eta^(w) whether selection is MD or GMD.
+  ## "auto": use eta^(w) when eta_w exists, else fall back to eta^(c).
   if (identical(estimate_frame, "auto")) {
     estimate_frame <- if (is.null(bank$eta_w)) "ed" else "ged"
   }
   if (identical(estimate_frame, "ged") && is.null(bank$eta_w)) {
     .cdcat_abort("`estimate_frame = \"ged\"` requires a calibrated `eta_w`.")
   }
-  ## if GMD is used for selection, eta_w is required as well
+  ## Selection and classification are separate requirements: GMD_NDI needs
+  ## eta_w even when classification would be happy with eta^(c).
   if (identical(selection, "GMD_NDI") && is.null(bank$eta_w)) {
     .cdcat_abort("`GMD_NDI` requires a calibrated `eta_w`; ",
                  "run `npoly_calibrate()` first.")
   }
 
+  ## ---- result storage ----
+  ## Everything is preallocated: each examinee owns one row of `est`, one
+  ## element of each list and one entry of `n_steps`, so the loop never has to
+  ## grow an object (which would copy it at every step).
   est       <- matrix(NA_integer_, N, bank$K)
+  ## Item traces are lists because test lengths differ across examinees;
+  ## `resp_list[[i]]` is aligned with `admin[[i]]`.
   admin     <- vector("list", N)
   resp_list <- vector("list", N)
   n_steps   <- integer(N)
+  ## Fixed rules have a known length; adaptive rules reserve the cap and pad
+  ## shorter tests with NA in the hit matrices below.
   max_len   <- if (identical(termination$type, "fixed")) termination$length
                else termination$max_length
+  ## Hit records only make sense against `truth`, and `curve = FALSE` turns
+  ## them off to save N x max_len logicals and integers per run.
   hit_pat   <- if (curve && !is.null(truth)) matrix(NA, N, max_len) else NULL
   hit_att   <- if (curve && !is.null(truth)) matrix(NA_integer_, N, max_len) else NULL
 
+  ## ---- main loop: one adaptive test per examinee ----
   for (i in seq_len(N)) {
-    ## the quota is reset for every examinee (it constrains each test, not a global budget)
+    ## Each examinee starts from the same bank and, with a quota, from the
+    ## same budget; only the responses `data[i, ]` and the RNG draws differ.
+    ## Copy the quota instead of mutating it: R's copy-on-modify keeps the
+    ## original intact for the next examinee and for the `quota_used` report.
     quota_left <- if (is.null(quota)) NULL else quota
+    ## `used` holds item indices, `resp` the matching scores; the two vectors
+    ## are grown together and passed as a pair to every npoly_* helper.
     used <- integer(0); resp <- integer(0)
-    ## with a quota, the random first item can only be drawn from the covered categories
+    ## ---- first item ----
+    ## The first item is administered outside the repeat loop, so the estimate
+    ## inside it always has at least one response to work with.
+    ## With a quota, a random first item is drawn only from categories that
+    ## still have room, so the budget cannot be overspent on step 1.
     first <- if (!is.null(first_item)) {
       as.integer(first_item[i])
     } else if (is.null(quota)) {
@@ -444,33 +503,63 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
       cand <- which(as.character(cat_of_item) %in% names(quota))
       cand[sample.int(length(cand), 1L)]
     }
+    ## Record the item and its score immediately: the classification below
+    ## reads the (resp, used) pair and expects the first item to be there.
     used <- c(used, first); resp <- c(resp, data[i, first])
     if (!is.null(quota_left)) {
+      ## Charge the item to its category count; `cl` is a character scalar, so
+      ## the named lookup touches exactly one ledger column.
       cl <- as.character(cat_of_item[first])
       quota_left[cl] <- quota_left[cl] - 1L
     }
+    ## `step` is both the current test length and the column index into the
+    ## hit matrices; `cur` is a placeholder, overwritten before it is read.
     step <- 1L
     cur  <- rep(0L, bank$K)
 
+    ## ---- one step: classify, check the rule, select ----
     repeat {
+      ## Classification, Eq. (15). Re-estimating at the top of every iteration
+      ## is what makes `est[i, ]` and the last hit column refer to exactly the
+      ## current test length, never to a stale pattern.
       cur <- npoly_estimate(bank, resp, used, frame = estimate_frame,
                             level = dist_level)
 
+      ## Hit bookkeeping for the precision curve. `as.integer()` on both sides
+      ## matters because identical() compares types: `truth` may be a double
+      ## matrix while `cur` is integer. Line 1 tests the whole 0/1 pattern,
+      ## line 2 counts the attributes already correct.
+      ## `step` is the test length, so column `step` is the current point.
       if (curve && !is.null(truth)) {
         hit_pat[i, step] <- identical(as.integer(cur), as.integer(truth[i, ]))
         hit_att[i, step] <- sum(as.integer(cur) == as.integer(truth[i, ]))
       }
 
+      ## The rule decides on the refreshed estimate; for a fixed test this is
+      ## just length(used) >= termination$length.
       if (npoly_should_stop(termination, bank, resp, used,
                             frame = estimate_frame, level = dist_level)) break
+      ## Safety net for adaptive rules: the bank can run out before
+      ## max_length is reached, and an item may not be administered twice.
       if (length(used) >= bank$J) break
 
-      ## quota: only categories with a remaining balance are allowed
+      ## ---- candidate set ----
+      ## With a quota only categories with a positive balance stay eligible;
+      ## without one `allowed = NULL` keeps every unanswered item eligible.
+      ## A category absent from the quota indexes to NA and `which()` drops
+      ## it, so items outside the quota are simply never candidates.
       allowed <- if (is.null(quota_left)) NULL else
         which(quota_left[as.character(cat_of_item)] > 0L)
+      ## Eq. (10): one index per item. Answered and disallowed items come back
+      ## as -Inf, so a maximum below can never fall on them.
       score <- npoly_index(bank, selection, resp, used, allowed = allowed,
                            level = dist_level)
 
+      ## No finite index means no eligible candidate. Without a quota this is
+      ## unreachable (some item is always unused at this point), so the random
+      ## fallback is defensive. With a quota it means the remaining budget is
+      ## zero while the target length is not reached: abort instead of
+      ## silently shortening the test, which would break the quota contract.
       if (all(!is.finite(score))) {
         cand <- setdiff(seq_len(bank$J), used)
         if (is.null(quota_left)) {
@@ -480,32 +569,51 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
                        i, ", ", length(used), " items answered).")
         }
       } else {
+        ## Selection ties are broken uniformly at random; a unique maximum
+        ## consumes no RNG, so tie-free runs stay cheap and reproducible.
         best <- which(score == max(score))
         nxt <- if (length(best) > 1L) best[sample.int(length(best), 1L)] else best
       }
+      ## Append the chosen item and its score, then charge the ledger; this is
+      ## the same bookkeeping as for the first item, kept next to the draw so
+      ## an item is never recorded without its response.
       used <- c(used, nxt); resp <- c(resp, data[i, nxt])
       if (!is.null(quota_left)) {
         cl <- as.character(cat_of_item[nxt])
         quota_left[cl] <- quota_left[cl] - 1L
       }
+      ## Advance the hit-matrix column only after the response is appended,
+      ## so the next iteration classifies from the enlarged pair.
       step <- step + 1L
     }
 
-    ## reuse the last estimate of the loop to avoid a second call
-    ## (ties are broken at random, so calling again can give a different pattern and est would disagree with the curve's last point)
+    ## ---- close the examinee ----
+    ## Reuse the last estimate instead of calling npoly_estimate() again: ties
+    ## are broken at random, so a second call could return a different pattern
+    ## and `est[i, ]` would disagree with the curve's last point.
     est[i, ] <- cur
+    ## `used` and `resp` are handed over as-is; `n_steps` stores the same
+    ## number as length(used) because the plotting helpers expect a vector.
     admin[[i]] <- used; resp_list[[i]] <- resp
     n_steps[i] <- length(used)
     if (!is.null(quota_used_mat)) {
+      ## quota - quota_left is the consumption per category. Both vectors have
+      ## the same order, so the subtraction aligns by position; the names are
+      ## only carried along for the report.
       quota_used_mat[i, ] <- as.integer(quota - quota_left)
     }
   }
 
+  ## ---- result object ----
+  ## `npoly_result` is a plain list plus a class; the fields are documented in
+  ## the roxygen block above, so only the non-obvious copying is commented.
   out <- list(
     est = est, truth = truth, administered = admin, responses = resp_list,
     test_length = n_steps, hit_pattern = hit_pat, hit_attr = hit_att,
     n_steps = n_steps,
-    ## drop the calibration by-product `weights` (traceability only, not used in computation) to shrink the result
+    ## Drop the calibration by-product `weights` (traceability only, not used
+    ## in computation) to shrink the result; `b <- bank` shares the big
+    ## matrices until modified, so this copy is cheap.
     bank = { b <- bank; b$weights <- NULL; b },
     selection = selection, termination = termination,
     estimate_frame = estimate_frame, dist_level = dist_level,
@@ -514,6 +622,8 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
     first_item = first_item,
     time = as.numeric(difftime(Sys.time(), t_start, units = "secs"))
   )
+  ## The class tag is what makes print(), summary() and as.data.frame() below
+  ## dispatch on the result.
   class(out) <- "npoly_result"
   out
 }
@@ -556,13 +666,20 @@ npoly_run <- function(bank, data, selection = "MD_NDI",
 #' out$estimate_frame     # "ed": the bank is not calibrated
 #' @export
 print.npoly_result <- function(x, ...) {
+  ## Header only: the test-level indices are deliberately left to summary()
+  ## and npoly_indices(), so printing a large result stays cheap.
   cat("<npoly_result>\n")
   cat("  Examinees   :", nrow(x$est), "\n")
   cat("  Bank        :", x$bank$J, " items (", x$bank$K, " attributes)\n")
   cat("  Selection   :", x$selection, "\n")
+  ## `estimate_frame` is already resolved, so this line can disagree with the
+  ## selection method: MD_NDI on a calibrated bank still prints "ged".
   if (!is.null(x$estimate_frame))
     cat("  Frame       :", x$estimate_frame, " (seq-GNPED Eq. 15)\n")
   cat("  Termination :", x$termination$type, "\n")
+  ## The `Used` line pastes the whole N x length(quota) matrix, which paste()
+  ## recycles column-wise: it is a one-examinee smoke test, not a report. Read
+  ## `x$quota_used` itself when the per-examinee composition matters.
   if (!is.null(x$quota)) {
     cat("  Quota       :", paste(names(x$quota), x$quota, sep = "=", collapse = ", "),
         "\n")
@@ -622,6 +739,8 @@ print.npoly_result <- function(x, ...) {
 #' s                              # 14: ten design ones + PMR + AMR + 2 ACCRs
 #' @export
 summary.npoly_result <- function(object, ...) {
+  ## A thin wrapper: every number comes from npoly_indices(), and `result` is
+  ## kept so print() and the data-frame coercion can still reach the raw run.
   structure(list(indices = npoly_indices(object), result = object),
             class = "summary.npoly_result")
 }
@@ -689,20 +808,28 @@ summary.npoly_result <- function(object, ...) {
 #' npoly_indices(out)[["PMR"]]
 #' @export
 as.data.frame.npoly_result <- function(x, ...) {
+  ## The estimated pattern becomes a 0/1 string such as "101", which is how
+  ## results are reported and compared; collapse = "" joins one row.
   df <- data.frame(
     id          = seq_len(nrow(x$est)),
     test_length = x$test_length,
     pattern     = apply(x$est, 1L, paste0, collapse = ""),
     stringsAsFactors = FALSE
   )
+  ## `correct` is the per-examinee form of PMR: comparing the two strings is
+  ## the same exact-pattern test as all(est[i, ] == truth[i, ]).
   if (!is.null(x$truth)) {
     df$true_pattern <- apply(x$truth, 1L, paste0, collapse = "")
     df$correct      <- df$pattern == df$true_pattern
   }
+  ## Attribute columns are interleaved on purpose: est_A1, true_A1, est_A2,
+  ## ... so the estimate and the truth of one attribute sit side by side.
   for (k in seq_len(ncol(x$est))) {
     df[[paste0("est_A", k)]] <- x$est[, k]
     if (!is.null(x$truth)) df[[paste0("true_A", k)]] <- x$truth[, k]
   }
+  ## The settings are repeated on every row so a frame written to disk stays
+  ## self-describing.
   df$selection      <- x$selection
   df$estimate_frame <- x$estimate_frame
   df$dist_level     <- x$dist_level
@@ -747,7 +874,11 @@ as.data.frame.npoly_result <- function(x, ...) {
 #' @export
 print.summary.npoly_result <- function(x, ...) {
   cat("<summary.npoly_result>\n")
+  ## `%-18s` left-aligns the name and pads it to 18 characters; the two long
+  ## test-length names do not fit and push their value further right.
   idx <- x$indices
+  ## sprintf() renders NA as the string "NA", which marks an index that a
+  ## degenerate run (for example a one-item bank) cannot compute.
   for (n in names(idx)) cat(sprintf("  %-18s %.4f\n", n, idx[[n]]))
   invisible(x)
 }
@@ -775,11 +906,16 @@ print.summary.npoly_result <- function(x, ...) {
 #'   entries sum to `termination$length`.
 #' @noRd
 .npoly_check_quota <- function(quota, termination, cat_of_item, bank) {
+  ## NULL is the common case and means "no restriction".
   if (is.null(quota)) return(NULL)
+  ## The names are category counts and the values are item counts; a named
+  ## numeric vector is the whole contract, so anything unnamed is rejected.
   if (!is.numeric(quota) || is.null(names(quota))) {
     .cdcat_abort("`quota` must be a named integer vector, e.g. ",
                  "c(\"3\" = 10, \"4\" = 6).")
   }
+  ## Coerce both sides to integer so "2" and 2 behave the same; the NA check
+  ## catches names that are not numbers at all.
   k <- as.integer(names(quota)); v <- as.integer(quota)
   if (anyNA(k) || anyNA(v)) {
     .cdcat_abort("The names and values of `quota` must be integers.")
@@ -787,8 +923,11 @@ print.summary.npoly_result <- function(x, ...) {
   if (any(v < 0L)) .cdcat_abort("`quota` must be non-negative.")
   if (sum(v) == 0L) .cdcat_abort("`quota` must not be all zero.")
 
-  ## number of items of each category in the bank
+  ## Number of bank items available in each category count. `factor()` with
+  ## explicit levels keeps the counts named by category, matching `quota`.
   avail <- table(factor(cat_of_item, levels = sort(unique(cat_of_item))))
+  ## Reject impossible quotas up front: a request that cannot be filled would
+  ## otherwise abort in the middle of a run, after some examinees are done.
   for (i in seq_along(k)) {
     nm <- as.character(k[i])
     if (!nm %in% names(avail)) {
@@ -799,7 +938,8 @@ print.summary.npoly_result <- function(x, ...) {
                    "number of such items in the bank (", avail[[nm]], ").")
     }
   }
-  ## consistency with the fixed length
+  ## A quota only makes sense when the test length is known in advance, and
+  ## the sum check below is what guarantees the ledger ends at zero.
   if (!identical(termination$type, "fixed")) {
     .cdcat_abort("`quota` is only for fixed-length tests.")
   }
@@ -807,6 +947,8 @@ print.summary.npoly_result <- function(x, ...) {
     .cdcat_abort("The sum of `quota` (", sum(v), ") must equal the fixed length (",
                  termination$length, ").")
   }
+  ## Return a fresh named integer vector: npoly_run() mutates copies of it as
+  ## a per-examinee ledger, and the validated `quota` must stay pristine.
   out <- as.integer(v); names(out) <- as.character(k)
   out
 }

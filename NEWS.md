@@ -1,6 +1,11 @@
 # polycdcat 0.5.0 (polytomous nonparametric module npoly; audit revisions for ppoly)
 
 ## New in this version
+- Code comments in the core files (`*-run.R`, `*-bank.R`, `*-select.R`,
+  `*-utils.R`) were expanded from 20% to 40% of the code lines, so the
+  implementation can be read without reverse engineering the formulas; no
+  executable line changed.
+
 
 - `n01_gen_Q()` gained a **probability mode**: `p_attr` draws each item's
   attribute set with `K` independent Bernoulli trials, the same construction the

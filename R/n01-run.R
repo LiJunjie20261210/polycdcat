@@ -1,9 +1,17 @@
 # =============================================================================
 #                main loop and result object
 # -----------------------------------------------------------------------------
-# Flow for one examinee:
+# The public entry point is n01_run(): one bank, one response matrix, one
+# condition. It is a thin driver, so this file mostly sequences four helpers:
 #
-# Differs from p01: no posterior, only "distance -> weight -> estimate". The framework is set by `estimator`.
+#   n01_select()   -> n01_index()       score the items, take the maximum
+#   n01_estimate() -> n01_distance()    classify from the whole history
+#   n01_weights()  -> n01_distance()    final normalized pseudo-posterior
+#   n01_should_stop()                   fixed length or a weight-based rule
+#
+# Differs from p01: no posterior is tracked while the test runs, only
+# "distance -> weight -> estimate", and the framework is fixed by `estimator`
+# alone ("gnpc" reads the calibrated eta_w, the other three the 0/1 irp).
 # =============================================================================
 
 
@@ -311,68 +319,118 @@ n01_run <- function(bank, data,
                     start = c("random", "Q", "R"),
                     truth = NULL, seed = NULL,
                     curve = TRUE, R = NULL, first_item = NULL) {
+  ## ---- argument checks ----
+  ## Everything is validated before the RNG is touched and before any field is
+  ## allocated, so a rejected call leaves the RNG stream and the caller's
+  ## objects exactly as they were.
   if (!inherits(bank, "n01_bank")) {
     .cdcat_abort("`bank` must be a n01_bank.")
   }
+  ## Resolved once here: below, and in the result, `estimator` and `start` are
+  ## the full names, so no later comparison has to allow for a prefix.
   estimator <- match.arg(estimator)
   start     <- match.arg(start)
+  ## `termination` carries max_length, which sizes the two curve matrices, so a
+  ## foreign object cannot be given that contract.
   if (!inherits(termination, "n01_stop")) {
     .cdcat_abort("`termination` must come from ",
                  "`n01_stop_*()`.")
   }
+  ## A single non-NA logical: `curve` is used as `if (curve)` and as the
+  ## condition for allocating N x max_len fields, so ambiguity is refused.
   if (!is.logical(curve) || length(curve) != 1L || is.na(curve)) {
     .cdcat_abort("`curve` must be TRUE or FALSE.")
   }
+  ## Exact registry name, which makes the framework lookup below a single
+  ## match; an unknown name fails here with the list of the eight methods.
   selection <- .n01_check_method(selection)
 
-  ## Framework pairing: estimator and selection must belong to the same framework
+  ## ---- framework pairing ----
+  ## The estimator alone decides the framework; the selection method is looked
+  ## up in the static registry, where the exact name gives exactly one row, so
+  ## `sel_frame` is a length-1 string.
   frame <- if (identical(estimator, "gnpc")) "gnpc" else "npc"
   sel_frame <- n01_methods()$framework[n01_methods()$method == selection]
+  ## Run the pairing check before the first item: an n01_sel_gnpc_* function on
+  ## a 0/1 irp would score nonsense rather than fail, so the error names the
+  ## method, its framework, the estimator and the frame it implies.
   if (!identical(frame, sel_frame)) {
     .cdcat_abort("Selection method ", selection, " belongs to the ", sel_frame,
                  " framework and does not match estimator ", estimator, " (", frame,
                  " framework).")
   }
+  ## n01_index() would refuse a missing eta_w too, but only at the first
+  ## adaptive step; failing here keeps a GNPC run from starting at all.
   if (identical(frame, "gnpc") && is.null(bank$eta_w)) {
     .cdcat_abort("GNPC framework needs `eta_w` in the bank.")
   }
 
+  ## ---- responses ----
+  ## as.matrix() first, so a data frame is accepted, and is.numeric() after it,
+  ## so a list column cannot slip through as non-numeric input.
   data <- as.matrix(data)
   if (!is.numeric(data)) .cdcat_abort("`data` must be a numeric matrix.")
+  ## Column j must hold the score of item j: the loop indexes data[i, it] by
+  ## bank position and never matches columns by name.
   if (ncol(data) != bank$J) {
     .cdcat_abort("`data` has ", ncol(data), " columns but the bank has ", bank$J,
                  " items.")
   }
+  ## anyNA() before the range test: an NA would make `any(data < 0 | data > 1)`
+  ## NA as well, and `if (NA)` stops with a base R message instead of this one.
   if (anyNA(data)) .cdcat_abort("`data` must not contain NA.")
+  ## The check enforces the [0, 1] range only. The administered score is
+  ## truncated with as.integer() below, so a value such as 0.5 becomes 0.
   if (any(data < 0 | data > 1)) {
     .cdcat_abort("`data` may only contain 0 and 1.")
   }
 
+  ## Read once and reused by the truth check, the allocation and the main loop,
+  ## so the three can never disagree about the number of examinees.
   N <- nrow(data)
   K <- bank$K
+  ## ---- true patterns (optional) ----
+  ## `truth` never enters selection or estimation; it only fills the two hit
+  ## fields and the accuracy indices computed later.
   if (!is.null(truth)) {
     truth <- as.matrix(truth)
+    ## Integer storage: the per-step hit test then compares integers, and the
+    ## field stored in the result keeps the caller's rows unchanged.
     storage.mode(truth) <- "integer"
+    ## Quoting N and K makes a transposed truth distinguishable from one with
+    ## the wrong number of examinees.
     if (!all(dim(truth) == c(N, K))) {
       .cdcat_abort("`truth` must be a ", N, " x ", K,
                    " matrix.")
     }
+    ## An NA is not caught here: it turns the condition NA and R stops with a
+    ## "missing value" error, so the field has to be 0/1 without missing values.
     if (any(truth != 0 & truth != 1)) {
       .cdcat_abort("`truth` may only contain 0 and 1.")
     }
   }
 
+  ## ---- termination bound ----
+  ## max_len is read once: it sizes the two curve matrices and bounds the step
+  ## loop, and n01_should_stop() applies the same cap again at the end.
   max_len <- termination$max_length
-  ## Fixed length beyond the bank is a design error, reported first; max_length of a variable rule is only a safeguard, so a warning is enough
+  ## A fixed length beyond the bank is a design error and is reported first.
+  ## The max_length of a variable rule is only a safeguard, so exceeding it
+  ## warns and the bank size caps the test instead.
   if (identical(termination$type, "fixed") && termination$length > bank$J) {
     .cdcat_abort("Fixed length (", termination$length, ") exceeds the bank size (",
                  bank$J, ").")
   }
+  ## call. = FALSE: point at the user's call, not at this line of the package.
   if (max_len > bank$J) {
     warning("The test length cap (", max_len, ") exceeds the bank size (", bank$J,
             "); at most ", bank$J, " items can be administered.", call. = FALSE)
   }
+  ## Seeded only after every check above: a rejected call must not move the
+  ## caller's RNG stream.
   if (!is.null(seed)) set.seed(seed)
+  ## Coerced before the length and range tests, so 3.0 passes and an NA is
+  ## caught by anyNA() rather than by a comparison that would give NA.
   if (!is.null(first_item)) {
     first_item <- as.integer(first_item)
     if (length(first_item) != nrow(data) || anyNA(first_item) ||
@@ -383,62 +441,124 @@ n01_run <- function(bank, data,
   }
 
 
+  ## ---- result storage ----
+  ## est_out takes its column names from bank$ks, so row i stays a row of the
+  ## pattern table and its K attributes are addressable as A1..AK.
   est_out  <- matrix(NA_integer_, N, K, dimnames = list(NULL, colnames(bank$ks)))
+  ## One weight per row of bank$ks, that is 2^K columns in the same order.
   w_out    <- matrix(NA_real_, N, nrow(bank$ks))
+  ## test_len is filled from length(used) and n_steps from the step counter, so
+  ## the two agree by construction; n_steps is kept for the plotting helpers.
   test_len <- integer(N)
   n_steps  <- integer(N)
+  ## N x max_len and only column t is ever written, so the columns past the
+  ## stopping step stay NA: that is the documented shape of both fields.
   hit_pat  <- if (curve) matrix(NA, N, max_len) else NULL
   hit_att  <- if (curve) matrix(NA_integer_, N, max_len) else NULL
+  ## Histories are lists, one vector per examinee, because a variable-length
+  ## rule gives a different length to every examinee.
   administered <- vector("list", N)
   responses_l  <- vector("list", N)
 
+  ## Started after the allocation, so `elapsed` measures the examinee loop.
   t_begin <- Sys.time()
 
+  ## ---- main loop: one examinee at a time ----
   for (i in seq_len(N)) {
+    ## Per-examinee state, reset here: `used` and `given` grow in lockstep, so
+    ## used[p] was scored given[p] for every position p.
     k_rule <- 0L        # number of items chosen by the Q/R rule (fixed first item excluded)
     used  <- integer(0)
     given <- integer(0)
+    ## NULL means "nothing answered yet": n01_select() rebuilds it when a
+    ## method that reads the estimate needs one.
     est   <- NULL
 
+    ## ---- one step ----
+    ## The bound mirrors n01_should_stop()'s max_length cap; the test usually
+    ## stops earlier, and an exhausted bank can stop it earlier still.
     for (t in seq_len(max_len)) {
+      ## Recomputed every step: O(J) work against the O(J 2^K) of the index, and
+      ## it keeps the adaptive methods from having to track a used mask.
       cand <- setdiff(seq_len(bank$J), used)
+      ## Bank exhausted, which can happen when max_len > bank$J: stop before
+      ## asking a method to choose from an empty set.
       if (!length(cand)) break
 
+      ## Item choice, in priority order: fixed first item, start-up rule,
+      ## adaptive method. The branches are exclusive, so exactly one item is
+      ## appended per step.
       if (t == 1L && !is.null(first_item)) {
-        ## Fixed first item: only a common first-item set makes methods comparable
+        ## Fixed first item: only a common first-item set makes the two runs
+        ## comparable item by item.
         it <- first_item[i]
       } else if (start %in% c("Q", "R") && k_rule < K) {
-        ## Start-up phase: k_rule counts only rule-chosen items, so the fixed first item does not use up a step
+        ## Start-up phase: k_rule counts only rule-chosen items, so the fixed
+        ## first item does not use up a step.
         k_rule <- k_rule + 1L
+        ## The target is rebuilt from the whole history at every start-up step,
+        ## because n01_startup_target() keeps an already measured attribute only
+        ## after a correct single-attribute item and a Bernoulli(0.5) draw.
         target <- n01_startup_target(bank, start, used, given, k_rule, R = R)
+        ## Score the candidates only, then map the winning position back through
+        ## `cand`: which.max() takes the first maximum in item order, so the
+        ## start-up choice is deterministic and never draws.
         score  <- n01_startup_score(bank, target)[cand]
         it     <- cand[which.max(score)]
       } else if (t == 1L && identical(start, "random")) {
+        ## Uniform over the unanswered items, not over 1..J, so a fixed
+        ## first_item or an exhausted bank cannot bias the draw.
         it <- cand[sample.int(length(cand), 1L)]
       } else {
+        ## Adaptive step: n01_select() scores, masks the answered items and
+        ## breaks ties at random. Passing `est` avoids its internal default-NPC
+        ## rebuild, which would contradict `estimator = "gnpc"`.
         it <- n01_select(bank, selection, given, used, est = est,
                          candidates = cand)
       }
 
+      ## Append the item and its score in the same order; data[i, it] is that
+      ## item's score because the bank ordered the columns by item.
       used  <- c(used, it)
       given <- c(given, as.integer(data[i, it]))
+      ## Classify from the whole history, not incrementally: the two marginal
+      ## estimators are not a running update.
       est   <- n01_estimate(bank, given, used, method = estimator)
 
+      ## Written after every item, so a break on this step leaves t as the
+      ## observed length; test_len is recomputed from length(used) below.
       n_steps[i] <- t
+      ## Only when `curve` and `truth`: hit_pattern is the all-attributes
+      ## match, hit_attr the number of correct attributes, that is K minus
+      ## the Hamming distance between the estimate and the truth.
       if (curve && !is.null(truth)) {
         hit_pat[i, t] <- all(est == truth[i, ])
         hit_att[i, t] <- sum(est == truth[i, ])
       }
+      ## The stop check comes last, so a fixed length of L always records L
+      ## items and hit_pattern[i, L] equals est[i, ] == truth[i, ].
       if (n01_should_stop(termination, bank, given, used, t, frame = frame)) break
     }
 
+    ## ---- close the examinee ----
+    ## `est` holds the estimate after the last item. The NULL fallback is
+    ## defensive only: a non-empty bank makes the inner loop run at least once.
     est_out[i, ]     <- if (is.null(est)) NA_integer_ else est
+    ## Weights of the final history, normalized: a row sums to 1 and column a
+    ## belongs to row a of bank$ks, which is the documented contract.
     w_out[i, ]       <- n01_weights(bank, given, used, frame = frame)
+    ## The paths are stored as grown, in administration order; both vectors are
+    ## local to this iteration, so they are not shared with the next examinee.
     administered[[i]] <- used
     responses_l[[i]]  <- given
+    ## Equal to n_steps[i] by construction, but recomputed from the history
+    ## rather than assumed, so the two cannot drift apart.
     test_len[i]       <- length(used)
   }
 
+  ## ---- result object ----
+  ## structure() sets the class without copying the fields: `bank` and `truth`
+  ## are shared with the caller, and the matrices are the ones filled above.
   out <- structure(
     list(est = est_out, weights = w_out,
          administered = administered, responses = responses_l,
@@ -448,11 +568,15 @@ n01_run <- function(bank, data,
          selection = selection, estimator = estimator, frame = frame,
          first_item = first_item,
          termination = termination, start = start,
+         ## difftime() keeps its unit attached, so as.numeric() is needed to
+         ## store a plain number of seconds.
          elapsed = as.numeric(difftime(Sys.time(), t_begin, units = "secs")),
          call = match.call()),
     class = "n01_result"
   )
-  ## `elapsed` is the historical name; `time` matches the two multi-stage modules
+  ## `elapsed` is the historical name; `time` matches the two multi-stage
+  ## modules. Adding the field after the class is set keeps it last, as
+  ## documented, and leaves the class untouched.
   out$time <- out$elapsed
   out
 }
@@ -533,6 +657,8 @@ n01_run <- function(bank, data,
 #' suppressWarnings(print(fake))   # Length NaN, range Inf to -Inf
 #' @export
 print.n01_result <- function(x, ...) {
+  ## Display only: each line reads one field and none is validated, so a
+  ## hand-assembled result prints a blank or NaN instead of failing.
   cat("<n01_result>\n")
   cat("  Examinees  :", nrow(x$est), "\n")
   cat("  Attributes :", ncol(x$est), "\n")
@@ -541,9 +667,13 @@ print.n01_result <- function(x, ...) {
   cat("  Estimator  :", x$estimator, "\n")
   cat("  Start      :", x$start, "\n")
   cat("  Termination:", x$termination$type, "\n")
+  ## round() is display only: the stored test lengths keep their values. With
+  ## N = 0 the mean is NaN and min()/max() warn and return Inf / -Inf.
   cat("  Length     : mean", round(mean(x$test_length), 2),
       "(range", min(x$test_length), "-", max(x$test_length), "items)\n")
   cat("  Elapsed    :", round(x$elapsed, 1), "s\n")
+  ## invisible(x) returns the result itself, so print(out) can stand inside a
+  ## pipeline without altering the object.
   invisible(x)
 }
 
@@ -632,10 +762,14 @@ print.n01_result <- function(x, ...) {
 #' s2                             # prints "PMR/AMR  : truth required"
 #' @export
 summary.n01_result <- function(object, ...) {
+  ## All indices come from n01_indices(); this method only packages them with a
+  ## copy of the test lengths and the four strings that label the condition.
   idx <- n01_indices(object)
   out <- list(indices = idx, test_length = object$test_length,
               method = object$selection, estimator = object$estimator,
               frame = object$frame, termination = object$termination$type)
+  ## A class of its own, so print.summary.n01_result() can dispatch on it while
+  ## the run object itself stays untouched.
   class(out) <- "summary.n01_result"
   out
 }
@@ -707,12 +841,18 @@ summary.n01_result <- function(object, ...) {
 #' print(summary(out2))           # "PMR/AMR  : truth required"
 #' @export
 print.summary.n01_result <- function(x, ...) {
+  ## Same contract as the other print methods: read the fields, validate
+  ## nothing, return `x` invisibly.
   cat("<summary.n01_result>\n")
   cat("  Method     :", x$method, "in the", x$frame, "framework, estimator", x$estimator, "\n")
   cat("  Termination:", x$termination, "\n")
   cat("  Length     : mean", round(mean(x$test_length), 2),
       "(range", min(x$test_length), "-", max(x$test_length), "items)\n")
+  ## n01_indices() adds PMR and AMR only when the run carried truth, so the
+  ## names of the index vector are the test for which block to print.
   if ("PMR" %in% names(x$indices)) {
+    ## Four decimals are a display choice, and unname() drops the names that the
+    ## two labels on the left already show.
     cat("  PMR      :", round(unname(x$indices[["PMR"]]), 4), "\n")
     cat("  AMR      :", round(unname(x$indices[["AMR"]]), 4), "\n")
   } else {
@@ -809,22 +949,33 @@ print.summary.n01_result <- function(x, ...) {
 #' names(df2)                     # 8 columns: 3 + 3 + 2, no truth block
 #' @export
 as.data.frame.n01_result <- function(x, ...) {
-  ## Structurally identical to p01 / ppoly / npoly
+  ## Structurally identical to p01 / ppoly / npoly:
+  ## id, length, pattern, true pattern, interleaved attributes, settings.
+  ## The width comes from `est`, not from the bank, so a hand-built result with
+  ## fewer attribute columns yields a narrower frame instead of failing.
   K <- ncol(x$est)
+  ## apply(..., 1L, ...) walks the rows, so row i of the frame still describes
+  ## examinee i and `pattern` is a K-character string such as "101".
   out <- data.frame(
     id          = seq_len(nrow(x$est)),
     test_length = x$test_length,
     pattern     = apply(x$est, 1L, paste0, collapse = ""),
     stringsAsFactors = FALSE
   )
+  ## The truth block is inserted before the attribute block, which is why the
+  ## columns below end up interleaved as est_A1, true_A1, est_A2, ...
   if (!is.null(x$truth)) {
     out$true_pattern <- apply(x$truth, 1L, paste0, collapse = "")
     out$correct <- out$pattern == out$true_pattern
   }
+  ## Names are positional and never taken from colnames(x$est); with truth the
+  ## true_A partner follows its est_A column immediately.
   for (k in seq_len(K)) {
     out[[paste0("est_A", k)]] <- x$est[, k]
     if (!is.null(x$truth)) out[[paste0("true_A", k)]] <- x$truth[, k]
   }
+  ## Repeated scalars: data.frame() recycles a length-1 column to N rows, so
+  ## every row carries the settings of its condition.
   out$selection   <- x$selection
   out$estimator   <- x$estimator
   out

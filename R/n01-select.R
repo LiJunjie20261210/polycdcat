@@ -4,6 +4,14 @@
 # Three layers:
 #   n01_methods()   method table (single source of truth: name, framework, family, needs, function, reference)
 #   n01_index()     method name -> score vector of length J
+#   n01_select()    score vector -> one item (candidate set, -Inf masking, ties)
+#
+# Why a registry: adding a method touches n01_methods() and one n01_sel_*()
+# only, so the dispatch, the validation and the main loop stay as they are.
+# A wrong method name is reported together with the full list of accepted names.
+#
+# n01_index_table() is a debugging view: it runs both layers once and tabulates
+# the J rows, which is why it costs about two scoring passes per call.
 #
 # =============================================================================
 
@@ -145,13 +153,23 @@
 #'          error = function(e) conditionMessage(e))
 #' @export
 n01_methods <- function() {
+  ## ---- eight rows, one per method; the columns are positional ----
+  ## Entry i of every column describes method i, so the four NPC methods must
+  ## stay first and in one block, followed by their four GNPC twins in the same
+  ## family order. Reordering one column alone re-labels the methods.
   data.frame(
     method    = c("NPS", "DWIR", "NDBS", "HD_NDI",
                   "GNPS", "GDWIR", "GNDBS", "GHD_NDI"),
     framework = c(rep("npc", 4L), rep("gnpc", 4L)),
+    ## The four questions asked twice: entries 1-4 are the NPC family order and
+    ## entries 5-8 repeat it for the GNPC methods.
     family    = rep(c("discrimination", "weighted", "binary", "variance"), 2L),
+    ## Which reference matrix the method reads: irp for the NPC quartet and
+    ## eta_w for the GNPC quartet; n01_index() gates on this before dispatch.
     needs     = c(rep("irp", 4L), rep("eta_w", 4L)),
     requires  = rep("", 8L),        # v1 has no extra researcher-supplied parameters
+    ## `fun` names the implementation for the reader only: dispatch is a switch,
+    ## so a wrong entry here cannot send a call to the wrong function.
     fun       = c("n01_sel_nps", "n01_sel_dwir", "n01_sel_ndbs",
                   "n01_sel_hd_ndi", "n01_sel_gnps", "n01_sel_gdwir",
                   "n01_sel_gndbs", "n01_sel_ghd_ndi"),
@@ -166,9 +184,15 @@ n01_methods <- function() {
 
 # Same as p01: the registry is static, cached so the data.frame is not rebuilt on every selection.
 .n01_registry <- local({
+  ## `tbl` lives in this local() environment, not in the function below, so it
+  ## survives between calls and is shared by every caller of the module.
   tbl <- NULL
   function() {
+    ## `<<-` writes to the enclosing environment, which is what makes this a
+    ## cache; a plain `<-` would assign a local variable and rebuild every time.
     if (is.null(tbl)) tbl <<- n01_methods()
+    ## The cached frame is returned as is: R copies on modification, so a caller
+    ## that edits the result cannot corrupt the cache.
     tbl
   }
 })
@@ -181,9 +205,17 @@ n01_methods <- function() {
 #' @noRd
 .n01_check_method <- function(method) {
   tab <- .n01_registry()
+  ## ---- type first, so every malformed name gets the specific message ----
+  ## A non-character value, NULL, NA or a length > 1 would fail later with a
+  ## confusing message -- for NULL, "argument is of length zero" -- so the shape
+  ## is checked here and the error stays about the value itself.
   if (!is.character(method) || length(method) != 1L || is.na(method)) {
     .cdcat_abort("`method` must be a single method name.")
   }
+  ## ---- membership, exact and case-sensitive: no partial matching ----
+  ## The accepted names are listed in registry order, so the reader sees a valid
+  ## spelling next to the rejected one; the message is built from the table, so
+  ## it can never go stale.
   if (!method %in% tab$method) {
     .cdcat_abort("Unknown item selection method: ", method, ". Available: ",
                  paste(tab$method, collapse = ", "),
@@ -417,17 +449,26 @@ n01_methods <- function() {
 #'          error = function(e) conditionMessage(e))
 #' @export
 n01_index <- function(bank, method, responses, administered, est = NULL) {
+  ## ---- validate the bank and the method against the registry ----
   if (!inherits(bank, "n01_bank")) {
     .cdcat_abort("`bank` must be a n01_bank.")
   }
   method <- .n01_check_method(method)
   tab <- .n01_registry()
+  ## `needs` says which reference matrix the method reads. The GNPC gate sits
+  ## here, once, so every per-method function may assume the matrix exists and
+  ## no GNPC method can quietly fall back to its NPC twin.
   need <- tab$needs[tab$method == method]
   if (need == "eta_w" && is.null(bank$eta_w)) {
     .cdcat_abort("Build the bank with `n01_bank(Q, eta_w = ...)` or ",
                  "`n01_gnpc_fit()` first: ",
                  method, " needs `eta_w` in the bank.")
   }
+  ## ---- dispatch: one branch per method, argument lists differ on purpose ----
+  ## Only the two weighted methods read `est`, so it is forwarded to those two
+  ## and omitted for the six that ignore it. The final `.cdcat_abort` is
+  ## unreachable after .n01_check_method() and exists so that a row added to the
+  ## registry without a branch here fails loudly instead of returning NULL.
   switch(method,
          NPS     = n01_sel_nps(bank, responses, administered),
          DWIR    = n01_sel_dwir(bank, responses, administered, est = est),
@@ -625,23 +666,48 @@ n01_index <- function(bank, method, responses, administered, est = NULL) {
 #' @export
 n01_select <- function(bank, method, responses, administered, est = NULL,
                        candidates = NULL) {
+  ## ---- resolve the candidate set ----
+  ## NULL means "every item". setdiff() then removes the answered items and, as
+  ## a side effect, drops duplicates, so a repeated index cannot win twice. An
+  ## empty set is the only error raised here; everything else is left to
+  ## n01_index() so that the two functions report the same messages.
   candidates <- candidates %||% seq_len(bank$J)
   candidates <- as.integer(candidates)
   candidates <- setdiff(candidates, as.integer(administered))
   if (!length(candidates)) {
     .cdcat_abort("No candidate item (the candidate set is empty or all items are answered).")
   }
+  ## ---- rebuild the estimate only when the caller passed none ----
+  ## n01_estimate() defaults to the NPC estimator, whatever the method is, so
+  ## under GNPC this automatic estimate can disagree with the squared eta_w
+  ## distance used below. n01_run() always passes its own estimate and never
+  ## reaches this branch; a standalone GNPC call should do the same.
   if (is.null(est) && length(administered)) {
     est <- n01_estimate(bank, responses, administered)
   }
+  ## ---- score the whole bank, then mask what is not a candidate ----
+  ## The per-method functions score the full bank and mark answered items with
+  ## -Inf themselves; this second mask removes the items outside `candidates`.
+  ## Both markers end up as the same -Inf, which is exactly what keeps a
+  ## non-candidate out of the choice below.
   score <- n01_index(bank, method, responses, administered, est = est)
   score[!seq_along(score) %in% candidates] <- -Inf
 
+  ## ---- choose ----
+  ## Random fallback: no candidate has a finite score. NPS can exclude every
+  ## usable item on a short bank, and stopping there would end the test; drawing
+  ## one candidate keeps it alive and still never returns an answered item.
   if (all(!is.finite(score[candidates]))) {
     return(candidates[sample.int(length(candidates), 1L)])
   }
+  ## Maxima are compared exactly on the same vector, so two items tie only when
+  ## their scores are bit-identical; the subset keeps candidate order, which is
+  ## what makes the draw reproducible under a fixed seed.
   best <- candidates[is.finite(score[candidates]) &
                        score[candidates] == max(score[candidates])]
+  ## The `if` is an index expression, not a branch on the result: a tie draws
+  ## one position, a unique maximum takes position 1, and either way exactly
+  ## one item number is returned.
   best[if (length(best) > 1L) sample.int(length(best), 1L) else 1L]
 }
 
@@ -767,16 +833,31 @@ n01_select <- function(bank, method, responses, administered, est = NULL,
 #' @export
 n01_index_table <- function(bank, method, responses, administered, est = NULL,
                             candidates = NULL) {
+  ## `administered` is deliberately not removed here: this raw set decides the
+  ## `candidate` column, and n01_select() does the removal on its own copy.
   candidates <- as.integer(candidates %||% seq_len(bank$J))
+  ## ---- pass 1: the raw score vector, not masked by the candidate set ----
   score <- n01_index(bank, method, responses, administered, est = est)
+  ## ---- pass 2: the actual choice, which draws again ----
+  ## Two calls mean two independent draws on a tie, so `chosen` need not be the
+  ## row with the largest `index` even when the scores are equal.
   chosen <- n01_select(bank, method, responses, administered, est = est,
                        candidates = candidates)
   data.frame(
     item      = seq_len(bank$J),
     index     = score,
+    ## -Inf is the "cannot be used at this step" flag; it is not the complement
+    ## of `candidate`, because an answered item is excluded without being a
+    ## candidate and NPS excludes usable candidates. Only a malformed call
+    ## yields NA or NaN.
     excluded  = !is.finite(score),
+    ## From the two vectors alone, before n01_select() removes anything:
+    ## membership in `candidates` and absence from `administered`.
     candidate = seq_len(bank$J) %in% candidates &
       !seq_len(bank$J) %in% as.integer(administered),
+    ## A single item index is compared against all J positions: NA propagates
+    ## to every row (never an error) and an out-of-range index leaves every
+    ## row FALSE.
     chosen    = seq_len(bank$J) == chosen,
     stringsAsFactors = FALSE
   )

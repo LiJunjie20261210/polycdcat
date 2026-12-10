@@ -25,12 +25,23 @@
 #' @return An integer scalar, `x` coerced with [as.integer()].
 #' @noRd
 .n01_check_count <- function(x, name, min = 1L) {
+  ## ---- type and length first, so every count argument fails alike ----
+  ## These are the cheap checks, and running them before the integer test keeps
+  ## the message specific: a vector or an NA is "a single number", not "an
+  ## integer". `name` is passed in rather than deparsed from the call so that
+  ## the error quotes the argument the reader wrote, e.g. `J`.
   if (!is.numeric(x) || length(x) != 1L || is.na(x)) {
     .cdcat_abort("`", name, "` must be a single number.")
   }
+  ## A double is accepted when it equals its own integer cast, so `J = 300` as
+  ## typed by a user passes and 5.5 does not; the value is never silently
+  ## truncated.
   if (x != as.integer(x)) {
     .cdcat_abort("`", name, "` must be an integer.")
   }
+  ## ---- cast, then check the lower bound on the integer ----
+  ## The bound is tested after the cast so the comparison cannot be affected by
+  ## a fractional representation, and the integer is what the caller gets back.
   x <- as.integer(x)
   if (x < min) .cdcat_abort("`", name, "` must be >= ", min, ".")
   x
@@ -51,13 +62,23 @@
 #' @return A double matrix of dimension `J x K` with no dimnames.
 #' @noRd
 .n01_check_Q <- function(Q) {
+  ## ---- coerce a data frame, then check the type ----
+  ## A data frame is how Q is usually typed in by hand, so it is coerced instead
+  ## of refused. A logical matrix is refused on purpose: TRUE/FALSE is an easy
+  ## stand-in for 1/0, and the caller must cast it explicitly with as.numeric().
   if (is.data.frame(Q)) Q <- as.matrix(Q)
   if (!is.matrix(Q)) .cdcat_abort("`Q` must be a matrix.")
   if (!is.numeric(Q)) .cdcat_abort("`Q` must be numeric.")
+  ## ---- content: no NA, entries strictly 0 or 1 ----
   if (anyNA(Q)) .cdcat_abort("`Q` must not contain NA.")
   if (any(Q != 0 & Q != 1)) {
     .cdcat_abort("`Q` may only contain 0 and 1.")
   }
+  ## ---- structure: no empty dimension and no empty row or column ----
+  ## An all-zero row is an item that measures nothing, an all-zero column an
+  ## attribute that no item measures. Neither can be interpreted: the first
+  ## makes its ideal-response row all 1, the second leaves an attribute with no
+  ## evidence at all. Both are refused here rather than downstream.
   if (!nrow(Q) || !ncol(Q)) {
     .cdcat_abort("`Q` needs at least one row and one column.")
   }
@@ -69,6 +90,12 @@
     .cdcat_abort("`Q` must not have an all-zero column (an attribute that no ",
                  "item measures).")
   }
+  ## ---- return an unnamed double matrix ----
+  ## as.numeric() drops the dim attribute, so the shape is rebuilt explicitly;
+  ## that also casts an integer matrix to the documented double. Any dimnames
+  ## the caller supplied are gone after as.numeric(), and the names filled in
+  ## here are dropped again by unname(): the bank refers to attributes by
+  ## position and by `ks`, never by the Q column names.
   Q <- matrix(as.numeric(Q), nrow(Q), ncol(Q))
   if (is.null(colnames(Q))) colnames(Q) <- paste0("A", seq_len(ncol(Q)))
   ## Drop row names: rowSums / colSums would propagate them and break lookups by name
@@ -89,9 +116,18 @@
 #' @noRd
 .n01_irp_conjunctive <- function(Q, ks) {
   J <- nrow(Q)
+  ## Integer 0/1 output, J rows by 2^K columns. The values come from Q alone, so
+  ## they are exact and one small integer per cell is enough.
   out <- matrix(0L, J, nrow(ks))
   for (j in seq_len(J)) {
+    ## Columns of `ks` that item j measures. The constructor guarantees that a
+    ## Q-row is never all zero, so `kj` is never empty.
     kj <- which(Q[j, ] == 1L)
+    ## Conjunctive rule: pattern a masters item j iff it has a 1 in every column
+    ## of `kj`, that is iff the sum over those columns equals their count.
+    ## `drop = FALSE` keeps a one-attribute subset a matrix: without it the
+    ## subset is a vector, rowSums() returns one scalar, and the assignment
+    ## would recycle that scalar across all 2^K patterns.
     out[j, ] <- as.integer(rowSums(ks[, kj, drop = FALSE]) == length(kj))
   }
   out
@@ -115,6 +151,9 @@
 #' @return A double `J x 2^K` matrix, unnamed and free of `NA`.
 #' @noRd
 .n01_check_eta_w <- function(eta_w, Q, ks) {
+  ## ---- shape: one row per item, one column per pattern in the ks order ----
+  ## Only dimensions are visible here, so a transposed matrix passes when J
+  ## happens to equal 2^K; nothing more can be verified from the shape alone.
   J <- nrow(Q)
   L <- nrow(ks)
   if (is.data.frame(eta_w)) eta_w <- as.matrix(eta_w)
@@ -126,13 +165,23 @@
                  "one column per attribute pattern); got ", nrow(eta_w), " x ",
                  ncol(eta_w), ".")
   }
+  ## ---- values: finite, in [0, 1], which is what the distance expects ----
   if (anyNA(eta_w)) .cdcat_abort("`eta_w` must not contain NA.")
   if (any(eta_w < 0 | eta_w > 1)) {
     .cdcat_abort("`eta_w` values must be in \\[0, 1\\].")
   }
+  ## ---- projection: row j depends only on the attributes in Q[j, ] ----
+  ## Two patterns that agree on the measured attributes are indistinguishable to
+  ## item j, so they must receive the same value; GNPC satisfies this by
+  ## construction, and a hand-edited matrix is the usual way to break it.
   for (j in seq_len(J)) {
     kj <- which(Q[j, ] == 1L)
+    ## Key each pattern by its values on the measured attributes only, so the
+    ## key is identical exactly for the patterns that must share a value.
     key <- .cdcat_pattern_key(ks[, kj, drop = FALSE])
+    ## Group the row by that key and count the distinct values per group, after
+    ## rounding to 12 decimals: numerical noise from an external calibration
+    ## passes, a real difference still shows up as two values.
     n_val <- tapply(eta_w[j, ], key, function(v) length(unique(round(v, 12L))))
     if (any(n_val > 1L)) {
       .cdcat_abort("`eta_w` row ", j, " varies across patterns that agree on the ",
@@ -319,11 +368,24 @@
 #'          error = function(e) conditionMessage(e))
 #' @export
 n01_bank <- function(Q, eta_w = NULL, source = "user") {
+  ## ---- validate the design and read its sizes ----
+  ## Q is the only argument that fixes J, K, the pattern table and the ideal
+  ## response, so it is validated first and nothing downstream rechecks it.
   Q  <- .n01_check_Q(Q)
   K  <- ncol(Q)
   J  <- nrow(Q)
+  ## cdcat_patterns() fixes the column order shared by irp and eta_w: column a
+  ## belongs to row a of ks. Building it once here keeps that one order in a
+  ## single place for every function of the module.
   ks <- cdcat_patterns(K)
+  ## eta_w is external and never derived from Q, so NULL simply stays NULL; only
+  ## a supplied matrix is checked. Its absence is what later keeps the four GNPC
+  ## methods unavailable.
   if (!is.null(eta_w)) eta_w <- .n01_check_eta_w(eta_w, Q, ks)
+  ## ---- assemble the bank; nothing is estimated and no RNG is used ----
+  ## irp is derived from Q on the spot; `source` is stored as given -- a note,
+  ## not an argument any computation reads -- and params = "none" marks the bank
+  ## as parameter-free, which is how the two kinds of bank are told apart.
   structure(
     list(Q = Q, K = K, J = J, ks = ks,
          irp = .n01_irp_conjunctive(Q, ks),
@@ -443,11 +505,18 @@ n01_bank <- function(Q, eta_w = NULL, source = "user") {
 #'          error = function(e) conditionMessage(e))
 #' @export
 n01_bank_details <- function(bank) {
+  ## No coercion and no partial matching: a plain list that merely resembles a
+  ## bank is refused before any field is read.
   if (!inherits(bank, "n01_bank")) {
     .cdcat_abort("`bank` must be an n01_bank.")
   }
   J <- bank$J
+  ## paste0 with collapse concatenates each Q-row in attribute order, so row
+  ## c(1, 0, 1) becomes "101"; the letters A1..AK are only the column labels.
   q_str <- apply(bank$Q, 1L, paste0, collapse = "")
+  ## The design columns come first and in this order; rowSums() returns a double
+  ## even on a 0/1 matrix, so both counts are cast back to integer. The q column
+  ## is the row pasted together, read left to right as A1, A2, ...
   out <- data.frame(
     item         = seq_len(J),
     n_attributes = as.integer(rowSums(bank$Q)),
@@ -455,7 +524,12 @@ n01_bank_details <- function(bank) {
     n_master     = as.integer(rowSums(bank$irp)),
     stringsAsFactors = FALSE
   )
+  ## Presence, not NA: an uncalibrated bank gets a four-column frame, so check
+  ## names(out) rather than looking for missing values.
   if (!is.null(bank$eta_w)) {
+    ## Per-item extremes over the 2^K patterns. A row is constant across the
+    ## patterns that agree on the item's attributes, so the two extremes are its
+    ## non-master and master values; their gap measures how well it separates.
     out$eta_w_min <- apply(bank$eta_w, 1L, min)
     out$eta_w_max <- apply(bank$eta_w, 1L, max)
   }
@@ -539,11 +613,17 @@ n01_bank_details <- function(bank) {
 #' print(fake)              # K and source are blank, but the call succeeds
 #' @export
 print.n01_bank <- function(x, ...) {
+  ## Five fixed lines and no arithmetic: this is a display method, so nothing is
+  ## validated here and a list that carries the class but not the fields prints
+  ## a blank field instead of failing.
   cat("<n01_bank>\n")
   cat("  Items     :", x$J, "\n")
   cat("  Attributes:", x$K, "\n")
+  ## The framework line is exactly the condition the GNPC entry points test, so
+  ## it reports whether eta_w is present, not whether the matrices look sane.
   cat("  Framework :",
       if (is.null(x$eta_w)) "NPC (irp only)" else "NPC + GNPC (with eta_w)", "\n")
   cat("  Source    :", x$source, "\n")
+  ## Return the bank itself, not NULL, so the call can stand inside a pipeline.
   invisible(x)
 }

@@ -241,12 +241,20 @@ p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
   if (!is.null(seed)) set.seed(seed)
 
   ## ---------------------------------------------------------------- mode P
-  ## probability mode: every free row draws its attribute set with K Bernoulli
-  ## trials, the same construction the polytomous modules and n01_gen_Q() use
+  ## Probability mode, the same construction as the polytomous generators and
+  ## the dichotomous nonparametric module: every free row draws its attribute
+  ## set with K independent Bernoulli(p_attr) trials, so the size is
+  ## Binomial(K, p_attr) truncated at 1 rather than a fixed count. The identity
+  ## block is still pinned when qid = TRUE, because the Q start-up rule only
+  ## trusts single-attribute items.
   if (!is.null(p_attr)) {
+    ## the two arguments decide the same thing, so accepting both would make the
+    ## result depend on argument order -- refuse instead of guessing
     if (!is.null(prop_att)) {
       .cdcat_abort("Supply either `prop_att` or `p_attr`, not both.")
     }
+    ## a probability of 0 gives every item an empty set and 1 gives every item
+    ## all K attributes; neither is a usable design
     if (!is.numeric(p_attr) || length(p_attr) != 1L || is.na(p_attr) ||
         p_attr <= 0 || p_attr >= 1) {
       .cdcat_abort("`p_attr` must be a single number in (0, 1).")
@@ -256,6 +264,8 @@ p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
 
     Q <- matrix(0L, J, K)
     idx <- 0L
+    ## the identity block goes first so that attribute k has one guaranteed
+    ## single-attribute item, whatever the draws below turn out to be
     if (qid) {
       for (k in seq_len(K)) {
         idx <- idx + 1L
@@ -265,6 +275,10 @@ p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
     n_fallback <- 0L
     for (i in seq_len(J - idx)) {
       idx <- idx + 1L
+      ## Draw until the set is non-empty. Rejection sampling gives exactly the
+      ## Binomial(K, p_attr) distribution conditioned on at least one success,
+      ## which is what the design means; clamping an empty draw to one column
+      ## instead would pile probability mass on the single-attribute items.
       drawn <- NULL
       for (attempt in seq_len(max_attempts)) {
         cand <- stats::rbinom(K, 1L, p_attr)
@@ -273,6 +287,9 @@ p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
           break
         }
       }
+      ## Very small p_attr can exhaust the budget: fall back to one uniformly
+      ## chosen attribute and count it, so a systematically failing design shows
+      ## up in attr(Q, "n_fallback") instead of being invisible.
       if (is.null(drawn)) {
         drawn <- integer(K)
         drawn[sample.int(K, 1L)] <- 1L
@@ -280,6 +297,10 @@ p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
       }
       Q[idx, ] <- drawn
     }
+    ## Global coverage: random draws may leave an attribute unmeasured, which
+    ## would make its column of every ideal response all zero. One extra 1 in a
+    ## uniformly chosen row repairs that; with qid = TRUE the block already
+    ## covers every column, so this never fires there.
     for (k in seq_len(K)) {
       if (!any(Q[, k] == 1L)) Q[sample.int(J, 1L), k] <- 1L
     }

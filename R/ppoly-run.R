@@ -353,6 +353,9 @@ ppoly_run <- function(bank, data, selection = "PWKL",
                       estimator = c("MLE", "MAP", "EAP"),
                       truth = NULL, first_item = NULL, seed = NULL,
                       curve = TRUE) {
+  ## ---- 1) argument checks ----
+  ## No random number is drawn before set.seed() below, so an invalid call
+  ## fails here and leaves the RNG state untouched.
   if (!inherits(bank, "ppoly_bank")) {
     .cdcat_abort("`bank` must be a ppoly_bank.")
   }
@@ -364,14 +367,19 @@ ppoly_run <- function(bank, data, selection = "PWKL",
   if (!selection %in% ppoly_methods()$method) {
     .cdcat_abort("Unknown item selection method `", selection, "`.")
   }
+  ## ---- data and dimensions ----
   data <- .ppoly_check_dat(data, bank$Qc)
   N <- nrow(data)
+  ## truth is only compared later; it never drives estimation, selection
+  ## or stopping, so only its shape is validated here.
   if (!is.null(truth)) {
     truth <- as.matrix(truth)
     if (nrow(truth) != N || ncol(truth) != bank$K) {
       .cdcat_abort("`truth` must be an N x K matrix.")
     }
   }
+  ## NULL means a random first item per examinee; an explicit vector is
+  ## validated once here, so the loop cannot trip over it mid-run.
   if (!is.null(first_item) && length(first_item) != N) {
     .cdcat_abort("`first_item` must have length N.")
   }
@@ -382,6 +390,9 @@ ppoly_run <- function(bank, data, selection = "PWKL",
       .cdcat_abort("`first_item` must be within 1..", bank$J, ".")
     }
   }
+  ## The seed is set before the clock starts and before the first draw:
+  ## random first items and tie-breaks both consume the stream, so it has
+  ## to come first for the run to be reproducible.
   if (!is.null(seed)) set.seed(seed)
   t_start <- Sys.time()
 
@@ -390,6 +401,9 @@ ppoly_run <- function(bank, data, selection = "PWKL",
     .cdcat_abort("The fixed test length (", termination$length,
                  ") exceeds the number of items in the bank (", bank$J, ").")
   }
+  ## max_len is also the width of the hit matrices, so it must honour the
+  ## rule's upper bound even when the run stops earlier. A value above J
+  ## only warns: the loop caps the test at J items anyway.
   max_len <- termination$max_length
   if (max_len > bank$J) {
     warning("The maximum test length (", max_len, ") exceeds the number of items ",
@@ -399,6 +413,8 @@ ppoly_run <- function(bank, data, selection = "PWKL",
   ## ---- quota validation ----
   cat_of_item <- bank$max_score + 1L                 # categories per item
   quota <- .ppoly_check_quota(quota, termination, cat_of_item, bank)
+  ## The ledger is allocated once at full size; the loop fills row i and
+  ## never grows it, so all examinees share the same column set.
   quota_used_mat <- if (is.null(quota)) NULL else
     matrix(0L, N, length(quota), dimnames = list(NULL, names(quota)))
 
@@ -414,6 +430,10 @@ ppoly_run <- function(bank, data, selection = "PWKL",
     }
   }
 
+  ## ---- result containers ----
+  ## Everything is pre-allocated and row i is overwritten in place, so a
+  ## run stays linear in N. The NA entries in the hit matrices mark steps
+  ## an examinee never reached and are documented as such.
   est       <- matrix(NA_integer_, N, bank$K)
   post_mat  <- matrix(NA_real_, N, nrow(bank$patterns))
   admin     <- vector("list", N)
@@ -422,10 +442,16 @@ ppoly_run <- function(bank, data, selection = "PWKL",
   hit_pat   <- if (curve && !is.null(truth)) matrix(NA, N, max_len) else NULL
   hit_att   <- if (curve && !is.null(truth)) matrix(NA_integer_, N, max_len) else NULL
 
+  ## ---- 2) one examinee at a time ----
   for (i in seq_len(N)) {
+    ## used and resp are parallel: position s of each holds the item and
+    ## the score of step s, and both grow in lockstep.
     used <- integer(0)
     quota_left <- quota          # reset for every examinee
     resp <- integer(0)
+    ## Step 1 is unconditional, so every examinee answers at least one item
+    ## and test_length[i] >= 1; the result has no NA pattern to fall back on,
+    ## so this invariant is what it relies on.
     ## With a quota, the random first item is drawn only from the covered
     ## categories; otherwise the quota vector would gain an extra entry.
     first <- if (!is.null(first_item)) {
@@ -443,24 +469,45 @@ ppoly_run <- function(bank, data, selection = "PWKL",
       quota_left[cl] <- quota_left[cl] - 1L
     }
 
+    ## ---- 3) one step: update -> record -> stop check -> select ----
+    ## step is the 1-based test length and the column of the hit matrices;
+    ## it advances only after a new item is administered.
     step <- 1L
     repeat {
+      ## post and cur are recomputed from used on every pass: a test holds
+      ## at most max_len <= J items, so a fresh likelihood product is
+      ## cheaper and safer than an incremental one.
       post <- ppoly_post(bank, resp, used)
       cur  <- ppoly_estimate(bank, resp, used, method = estimator)
 
+      ## cur is alpha_hat, the reference pattern of the four KL methods
+      ## (Eqs. 4, 5, 8 and 10); GDI reads the posterior only. as.integer() on
+      ## both sides is deliberate: truth may be double or logical, and
+      ## identical() would otherwise call a numerically equal pattern a miss.
       if (curve && !is.null(truth)) {
         hit_pat[i, step] <- identical(as.integer(cur), as.integer(truth[i, ]))
         hit_att[i, step] <- sum(as.integer(cur) == as.integer(truth[i, ]))
       }
 
+      ## The estimate was just refreshed, so the last recorded hit is the
+      ## one stored in est[i, ]. The second break is the hard cap: a bank of J
+      ## items cannot supply a J+1-th, which makes a max_len above J safe.
       if (ppoly_should_stop(termination, bank, resp, used)) break
       if (length(used) >= bank$J) break
 
       ## quota: only categories with a remaining balance are allowed
+      ## The mask is per category, not per item: once a balance reaches 0
+      ## none of its items may be picked, however well it scores.
       allowed <- if (is.null(quota_left)) NULL else
         which(quota_left[as.character(cat_of_item)] > 0L)
+      ## One vectorised pass scores the whole bank; answered and disallowed
+      ## items come back as -Inf, leaving only the tie-break to decide.
       score <- ppoly_index(bank, selection, resp, used, est = cur,
                            allowed = allowed)
+      ## Defensive branch: no candidate at all. Without a quota that can
+      ## only mean every item has been used, so any unused one will do.
+      ## With a quota the ledger turned out infeasible, and aborting beats
+      ## silently returning a test shorter than the promised length.
       if (all(!is.finite(score))) {
         cand <- setdiff(seq_len(bank$J), used)
         if (is.null(quota_left)) {
@@ -470,9 +517,15 @@ ppoly_run <- function(bank, data, selection = "PWKL",
                        "(examinee ", i, ", ", length(used), " items answered).")
         }
       } else {
+        ## Ties are broken uniformly among the maximizers, not in bank
+        ## order; this is why the RNG is consumed even with a fixed first
+        ## item.
         best <- which(score == max(score))
         nxt <- if (length(best) > 1L) best[sample.int(length(best), 1L)] else best
       }
+      ## Only the winner is appended, and its score is read in the same
+      ## place, so used and resp cannot drift apart; the ledger follows the
+      ## same order, which is what makes quota_used match the test.
       used <- c(used, nxt)
       if (!is.null(quota_left)) {
         cl <- as.character(cat_of_item[nxt])
@@ -482,16 +535,25 @@ ppoly_run <- function(bank, data, selection = "PWKL",
       step <- step + 1L
     }
 
+    ## ---- 4) store the finished test ----
+    ## post comes from the last pass and already refers to the final used;
+    ## the estimate is recomputed so that est and post follow the same call
+    ## pattern even if the loop is ever changed to break earlier.
     post_mat[i, ] <- post
     est[i, ]      <- ppoly_estimate(bank, resp, used, method = estimator)
     admin[[i]]    <- used
     resp_list[[i]] <- resp
     n_steps[i]    <- length(used)
+    ## quota - quota_left counts the items of each category actually used.
     if (!is.null(quota_used_mat)) {
       quota_used_mat[i, ] <- as.integer(quota - quota_left)
     }
   }
 
+  ## ---- 5) assemble the result ----
+  ## post/weights and test_length/n_steps are the same objects under two
+  ## names; the aliases keep older scripts working and cost nothing, since
+  ## R copies a vector only once one of the two is modified.
   out <- list(
     est = est, post = post_mat, weights = post_mat,
     truth = truth, administered = admin, responses = resp_list,
@@ -583,6 +645,7 @@ ppoly_run <- function(bank, data, selection = "PWKL",
 #' identical(v$value, out)   # TRUE
 #' @export
 print.ppoly_result <- function(x, ...) {
+  ## Fixed layout of seven lines, so two runs can be compared with diff().
   cat("<ppoly_result>\n")
   cat("  Examinees   :", nrow(x$est), "\n")
   cat("  Bank        :", x$bank$J, " items (", x$bank$K, " attributes)\n")
@@ -590,6 +653,8 @@ print.ppoly_result <- function(x, ...) {
   cat("  Estimator   :", x$estimator, "\n")
   cat("  Termination :", x$termination$type, "\n")
   cat("  Mean length :", round(mean(x$test_length), 1), "\n")
+  ## Only fields every result carries are read, so curve = FALSE prints
+  ## the same header.
   invisible(x)
 }
 
@@ -687,6 +752,8 @@ print.ppoly_result <- function(x, ...) {
 #' length(summary(out_nt)$indices)   # 10: PMR / AMR need `truth`
 #' @export
 summary.ppoly_result <- function(object, ...) {
+  ## All the work happens in ppoly_indices(); the result is stored
+  ## untouched, so the summary is a pure function of the run.
   idx <- ppoly_indices(object)
   structure(list(indices = idx, result = object), class = "summary.ppoly_result")
 }
@@ -760,7 +827,11 @@ summary.ppoly_result <- function(object, ...) {
 #' @export
 print.summary.ppoly_result <- function(x, ...) {
   cat("<summary.ppoly_result>\n")
+  ## Names are left-aligned in an 18-character field, the longest index
+  ## name plus two, and values are fixed at four decimals so printouts can
+  ## be diffed line by line; sprintf() pads a longer name, never truncates.
   idx <- x$indices
+  ## Iterate over the names to keep the stored order of the vector
   for (n in names(idx)) {
     cat(sprintf("  %-18s %.4f\n", n, idx[[n]]))
   }
@@ -861,20 +932,29 @@ print.summary.ppoly_result <- function(x, ...) {
 #' ncol(as.data.frame(out_nt))   # 7
 #' @export
 as.data.frame.ppoly_result <- function(x, ...) {
+  ## apply(..., 1L, ...) walks the rows, so row i of df describes
+  ## examinee i; every entry of est is a single 0/1 digit, which makes the
+  ## concatenated pattern unambiguous and exactly K characters long.
   df <- data.frame(
     id         = seq_len(nrow(x$est)),
     test_length = x$test_length,
     pattern    = apply(x$est, 1L, paste0, collapse = ""),
     stringsAsFactors = FALSE
   )
+  ## The truth block precedes the per-attribute block and exists only with
+  ## truth, hence 5 + K columns without it and 7 + 2K with it.
   if (!is.null(x$truth)) {
     df$true_pattern <- apply(x$truth, 1L, paste0, collapse = "")
     df$correct <- df$pattern == df$true_pattern
   }
+  ## One attribute per iteration, estimate then truth, so the interleaved
+  ## layout is est_A1, true_A1, est_A2, ... as documented.
   for (k in seq_len(ncol(x$est))) {
     df[[paste0("est_A", k)]] <- x$est[, k]
     if (!is.null(x$truth)) df[[paste0("true_A", k)]] <- x$truth[, k]
   }
+  ## The settings are constant per run but repeated on every row, so a
+  ## frame that rbind()s several conditions stays self-describing.
   df$selection <- x$selection
   df$estimator <- x$estimator
   df
@@ -928,11 +1008,15 @@ as.data.frame.ppoly_result <- function(x, ...) {
 #' @seealso [ppoly_run()], which calls this function once per condition
 #' @noRd
 .ppoly_check_quota <- function(quota, termination, cat_of_item, bank) {
+  ## No quota is the common case: the loop keeps its unrestricted set.
   if (is.null(quota)) return(NULL)
   if (!is.numeric(quota) || is.null(names(quota))) {
     .cdcat_abort("`quota` must be a named integer vector, e.g. ",
                  "c(\"3\" = 10, \"4\" = 6).")
   }
+  ## k holds the category counts (the names) and v the requested item
+  ## counts (the values). as.integer("3.5") is NA, and the NA check below is
+  ## what rejects it; suppressWarnings() only hides that expected warning.
   k <- suppressWarnings(as.integer(names(quota)))
   v <- suppressWarnings(as.integer(quota))
   if (anyNA(k) || anyNA(v)) {
@@ -941,8 +1025,12 @@ as.data.frame.ppoly_result <- function(x, ...) {
   if (any(v < 0L)) .cdcat_abort("`quota` must be non-negative.")
   if (sum(v) == 0L) .cdcat_abort("`quota` must not be all zero.")
 
+  ## ---- availability in the bank ----
   ## number of items of each category in the bank
   avail <- table(factor(cat_of_item, levels = sort(unique(cat_of_item))))
+  ## table() over a factor with explicit levels keeps one entry per
+  ## category present and names them "2", "3", ...; absent categories are
+  ## reported first, so avail[[nm]] below can never return NULL.
   for (i in seq_along(k)) {
     nm <- as.character(k[i])
     if (!nm %in% names(avail)) {
@@ -953,6 +1041,9 @@ as.data.frame.ppoly_result <- function(x, ...) {
                    "number of such items in the bank (", avail[[nm]], ").")
     }
   }
+  ## ---- consistency with the termination rule ----
+  ## A quota fixes the composition of every test, which only makes sense
+  ## for a fixed length; the sum check comes last, once the counts passed.
   if (!identical(termination$type, "fixed")) {
     .cdcat_abort("`quota` is only for fixed-length tests.")
   }
@@ -960,6 +1051,8 @@ as.data.frame.ppoly_result <- function(x, ...) {
     .cdcat_abort("The sum of `quota` (", sum(v), ") must equal the fixed length (",
                  termination$length, ").")
   }
+  ## Rebuild the vector: integer counts and canonical character names, in
+  ## the order supplied, because the loop indexes the ledger by name.
   out <- as.integer(v); names(out) <- as.character(k)
   out
 }

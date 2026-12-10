@@ -6,6 +6,23 @@
 #   irp         =  J x 2^K ideal responses, values 0..m_j
 #
 # Why a list rather than a 3-D array: m_j can differ across items (ragged),
+# so a list keeps every item at its natural height while a 3-D array would
+# need padding rows that every consumer would have to skip explicitly.
+#
+# Conventions that hold throughout this file:
+#   * pattern index c in 1..2^K is row c of cdcat_patterns(K); attribute A1
+#     varies fastest, so column c of every bank matrix belongs to pattern c;
+#   * item index j is the item id, 1..J, because .ppoly_check_qc() has already
+#     sorted Qc by (item, step), so the rows of item j form one contiguous
+#     block and row s of that block is step s;
+#   * score category b runs over 0..m_j while step h runs over 1..m_j, so a
+#     category-indexed matrix has one row more than the item has steps.
+#
+# Layout of the file: the exported constructor ppoly_bank(), the two methods
+# ppoly_bank_details() and print.ppoly_bank(), then the internal builders
+# .ppoly_check_qc(), .ppoly_kl_array(), .ppoly_above(), .ppoly_esc() and
+# .ppoly_irp(). The constructor validates and dispatches only: every derived
+# table is built by exactly one internal function and nothing is recomputed.
 #
 # =============================================================================
 
@@ -236,7 +253,17 @@
 #'          error = function(e) conditionMessage(e))
 #' @export
 ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
+  ## ---- 1) canonical Qc, K, and the length of probs ----
+  ## .ppoly_check_qc() does two jobs: it rejects malformed input and it sorts
+  ## Qc by (item, step). Every row operation below assumes that canonical
+  ## order -- max_score counts rows per item, .ppoly_irp() reads the row block
+  ## of an item as consecutive steps -- so it has to run before any row of Qc
+  ## is interpreted.
   Qc <- .ppoly_check_qc(Qc)
+  ## K is redundant with Qc (it is ncol(Qc) - 2), so it is inferred rather
+  ## than required; an explicit K is a self-check. It is validated before being
+  ## widened to integer so that NA, a vector and 2.5 are all rejected here and
+  ## not inside the 2^K arithmetic later.
   if (is.null(K)) K <- ncol(Qc) - 2L
   if (!is.numeric(K) || length(K) != 1L || is.na(K) || K < 1L ||
       K != as.integer(K)) {
@@ -247,10 +274,17 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
     .cdcat_abort("`K` (", K, ") does not match the number of attribute columns in `Qc` (", ncol(Qc) - 2L,
                  ").")
   }
+  ## probs is indexed positionally by item, so it must be a list: a bare matrix
+  ## cannot express ragged per-item heights, and a vector would be recycled
+  ## silently. Reject the wrong container before looking inside it.
   if (!is.list(probs)) {
     .cdcat_abort("`probs` must be a list.")
   }
 
+  ## .ppoly_check_qc() has already forced the ids to be 1..J, so sort() is a
+  ## no-op on the values; it pins the ordering the rest of the function relies
+  ## on: position i is item id items[i], list element probs[[i]] and row i of
+  ## every J-row matrix. The length check keeps those three indexings aligned.
   items <- sort(unique(Qc[, 1L]))
   J <- length(items)
   if (length(probs) != J) {
@@ -258,14 +292,30 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
                  " items.")
   }
 
-  ## score upper bound of each item = number of steps
+  ## ---- 2) the shape of the bank, from Qc alone ----
+  ## Qc has exactly one row per (item, step) pair, so counting the rows of
+  ## item i counts its steps: that count is the maximum score m_i and, plus
+  ## one, the number of score categories, i.e. the row count probs[[i]] must
+  ## have. Nothing here reads probs, so a bank's shape never depends on the
+  ## probabilities it is given.
   max_score <- integer(J)
+  ## Built once and stored in the bank: every derived matrix has one column per
+  ## row of ks, so this call fixes the width of kl, above and esc. It is also
+  ## the table .ppoly_irp() walks, and its first column is A1.
   ks <- cdcat_patterns(K)
   for (i in seq_len(J)) {
     max_score[i] <- sum(Qc[, 1L] == items[i])
   }
 
-  ## convert everything to a numeric matrix (tolerate data.frame / tibble)
+  ## ---- 3) normalize probs to double matrices ----
+  ## data frames (and therefore tibbles) reach here with integer or logical
+  ## columns; storage.mode() forces double so the helpers below are type-stable
+  ## and the stored matrices are all doubles. A factor column survives as
+  ## character through as.matrix() and is then rejected by the is.numeric()
+  ## test as non-numeric, which is the intended error rather than a silent
+  ## conversion to level codes.
+  ## lapply() runs over positions rather than elements so the error message can
+  ## name the offending item by index and the output keeps the input order.
   probs <- lapply(seq_along(probs), function(i) {
     p <- probs[[i]]
     if (is.data.frame(p)) p <- as.matrix(p)
@@ -281,7 +331,12 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
     p
   })
 
-  ## the probability matrix of each item must have m_j + 1 rows, and each column (each pattern) must sum to 1
+  ## ---- 4) every column must be a distribution ----
+  ## Two independent checks share this loop. The shape must be (m_i + 1) x
+  ## 2^K: rows are score categories 0..m_i, not steps, and columns are the
+  ## attribute patterns in the order of ks. Every column must sum to 1 because
+  ## below, and in every selection rule, column c is read as the complete
+  ## distribution of pattern c.
   for (i in seq_len(J)) {
     want <- max_score[i] + 1L
     if (nrow(probs[[i]]) != want || ncol(probs[[i]]) != nrow(ks)) {
@@ -289,15 +344,27 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
                    " matrix, with one row per score category and",
                    " one column per attribute pattern.")
     }
+    ## finiteness first: NaN would make the range test below return NA, so
+    ## if() would fail with a missing-value error, and Inf would be reported
+    ## as an entry outside [0, 1] instead of a non-finite one; both also
+    ## poison colSums() further down
     p <- probs[[i]]
     if (anyNA(p) || any(!is.finite(p))) {
       .cdcat_abort("`probs[[", i, "]]` has NA or non-finite",
                    " entries.")
     }
+    ## a slack of 1e-8 at both ends absorbs rounding noise in probabilities
+    ## that came from a model fit or from decimal literals; a genuine negative
+    ## entry or a value above 1 is far outside that band and still fails
     if (any(p < -1e-8) || any(p > 1 + 1e-8)) {
       .cdcat_abort("`probs[[", i, "]]` must have all entries",
                    " in [0, 1].")
     }
+    ## a loose absolute tolerance: the columns may come from a sequential model
+    ## (with the step success probabilities multiplied out) or from a parameter
+    ## matrix that was rounded, so exact equality would reject legitimate input.
+    ## The observed range goes into the message so a user can tell rounding
+    ## noise from a column that was never normalized at all.
     cs <- colSums(p)
     if (any(abs(cs - 1) > 1e-6)) {
       .cdcat_abort("Every column of `probs[[", i, "]]` must sum to 1;",
@@ -306,6 +373,16 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
     }
   }
 
+  ## ---- 5) assemble ----
+  ## The provenance split is deliberate and is what the documentation
+  ## promises: max_score, patterns and irp follow from Qc alone; kl, above and
+  ## esc follow from probs alone. Two banks sharing Qc therefore have identical
+  ## ideal responses even when their probabilities disagree, and nothing here
+  ## checks monotonicity or the sequential structure of probs -- this is a
+  ## validating container, not a model.
+  ## unname() on Qc, max_score and probs is defensive: the fields are stored
+  ## without dimnames so that identical() between a hand-built bank and a
+  ## fitted one does not fail on labels alone.
   out <- list(
     Qc        = unname(Qc),
     K         = K,
@@ -314,12 +391,18 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
     max_score = unname(as.integer(max_score)),
     patterns  = ks,
     probs     = lapply(probs, unname),
+    ## Qc-only field: ideal scores under the sequential rule
     irp       = .ppoly_irp(Qc, K, max_score),
+    ## probs-only fields (this one and the two below): three views of the same
+    ## distributions, precomputed because selection reads them at every step
     kl        = .ppoly_kl_array(probs, K),
     above     = .ppoly_above(probs, max_score),
     esc       = .ppoly_esc(probs),
     source    = source
   )
+  ## the class tag is attached only once every field exists, so a construction
+  ## that aborted halfway can never hand back a half-built object that claims
+  ## to be a ppoly_bank
   class(out) <- "ppoly_bank"
   out
 }
@@ -426,16 +509,36 @@ ppoly_bank <- function(Qc, probs, K = NULL, source = NULL) {
 #'          error = function(e) conditionMessage(e))
 #' @export
 ppoly_bank_details <- function(bank) {
+  ## The class check is the whole validation. Only the fields Qc, J, max_score
+  ## and irp are read below, so any list carrying them would work; an unclassed
+  ## list silently succeeding is exactly the failure mode this guard closes.
   if (!inherits(bank, "ppoly_bank")) {
     .cdcat_abort("`bank` must be a ppoly_bank.")
   }
+  ## one S_j x K 0/1 block per item: -(1:2) drops the item id and step id
+  ## columns, leaving only the attribute columns. drop = FALSE keeps a
+  ## single-step item as a 1 x K matrix instead of collapsing it to a vector,
+  ## which colSums() below needs. Selecting rows by item id rather than by
+  ## position is safe because Qc is sorted by (item, step), so item ids
+  ## 1..J come out in order and the list index equals the item id.
   steps <- lapply(seq_len(bank$J), function(j)
     bank$Qc[bank$Qc[, 1L] == j, -(1:2), drop = FALSE])
+  ## The row order is imposed by seq_len(bank$J), so item j sits in row j and
+  ## every vector below can be indexed by item id directly.
   data.frame(
     item      = seq_len(bank$J),
     n_steps   = bank$max_score,
+    ## categories, not steps: score 0 is a category too, so this is m_j + 1
     n_cat     = bank$max_score + 1L,
+    ## attrs counts distinct attributes, not 1s: colSums() sums each column
+    ## over the steps of the item and > 0 folds an attribute measured by two
+    ## steps to a single count, which is why a two-step item on one attribute
+    ## reports 1 and not 2.
     attrs     = vapply(steps, function(m) sum(colSums(m) > 0), integer(1)),
+    ## rows of irp are items, so MARGIN = 1 reduces one item at a time. The
+    ## minimum is 0 and the maximum is m_j for every item -- the pattern table
+    ## holds the all-zero and the all-one pattern -- so a value other than
+    ## "0-m_j" means irp and Qc disagree.
     irp_range = apply(bank$irp, 1L, function(x)
       paste0(min(x), "-", max(x))),
     stringsAsFactors = FALSE
@@ -520,12 +623,24 @@ ppoly_bank_details <- function(bank) {
 #' length(capture.output(print(bank)))   # 4: without a source
 #' @export
 print.ppoly_bank <- function(x, ...) {
+  ## The number of lines is part of the documented output: four when source is
+  ## NULL, five when it is set. Keep one cat() per line and the source line
+  ## last, so that count stays easy to see and to check.
   cat("<ppoly_bank>\n")
   cat("  items     :", x$J, "\n")
   cat("  attributes:", x$K, "\n")
+  ## range() of max_score always has length two, even for a bank whose items
+  ## all have the same number of steps, hence the doubled value such as "2-2"
+  ## rather than a single number. The category range is that same range shifted
+  ## by one, which is why it is computed from range(max_score) instead of being
+  ## accumulated separately.
   cat("  max score :", paste(range(x$max_score), collapse = "-"),
       "(categories", paste(range(x$max_score + 1L), collapse = "-"), ")\n")
+  ## provenance is optional and never validated, so the line is simply omitted
+  ## when the constructor was called without a source note
   if (!is.null(x$source)) cat("  source    :", x$source, "\n")
+  ## invisible so that print(bank) prints at top level and out <- print(bank)
+  ## still receives the intact bank
   invisible(x)
 }
 
@@ -535,15 +650,26 @@ print.ppoly_bank <- function(x, ...) {
 #' Validate a category-level Qc matrix
 #' @noRd
 .ppoly_check_qc <- function(Qc) {
+  ## coerce first so that integer matrices, data frames and tibbles all go
+  ## through exactly the same tests; the type test below then only has to
+  ## reject genuinely non-numeric input such as a character matrix
   Qc <- as.matrix(Qc)
   if (!is.numeric(Qc)) {
     .cdcat_abort("`Qc` must be numeric.")
   }
+  ## two id columns plus at least one attribute column is the minimum that can
+  ## describe a step; anything narrower leaves nothing for -(1:2) to strip and
+  ## nothing for the rowSums() test below to look at
   if (ncol(Qc) < 4L) {
     .cdcat_abort("`Qc` needs at least 4 columns: item id, step id",
                  " and at least one attribute.")
   }
+  ## NA is rejected before the 0/1 test because any() over a comparison that
+  ## contains NA returns NA, and if(NA) would fail with a missing-value error
+  ## instead of a message that names the problem
   if (anyNA(Qc)) .cdcat_abort("`Qc` must not contain NA.")
+  ## the steps are read later with == 1, so an entry of 2 or 0.5 would be
+  ## silently treated as "not measured" rather than rejected
   if (any(!Qc[, -(1:2)] %in% c(0, 1))) {
     .cdcat_abort("The attribute columns of `Qc` must be 0/1.")
   }
@@ -553,24 +679,38 @@ print.ppoly_bank <- function(x, ...) {
                  " integers.")
   }
   ## item IDs are consecutive; the step IDs of each item start at 1 and are consecutive
+  ## (identical() against seq_along() is the compact way to say "exactly 1..n":
+  ## as.integer() puts both sides in the same type and the sort() call makes
+  ## the left side ascending, so only a missing id or an id above n can fail)
   items <- sort(unique(Qc[, 1L]))
   if (!identical(as.integer(items), seq_along(items))) {
     .cdcat_abort("`Qc` item ids must be consecutive integers starting at 1.")
   }
   for (j in items) {
     s <- Qc[Qc[, 1L] == j, 2L]
+    ## same test per item: the steps of item j must be exactly 1..S_j, because
+    ## row s of the item's block is read as step s by .ppoly_irp()
     if (!identical(sort(as.integer(s)), seq_along(s))) {
       .cdcat_abort("step ids of item ", j, " must be consecutive",
                    " integers starting at 1.")
     }
   }
+  ## an empty step would make the all() test in .ppoly_irp() vacuously TRUE, so
+  ## the step would count as completed for every pattern and inflate the score
   if (any(rowSums(Qc[, -(1:2), drop = FALSE]) == 0)) {
     .cdcat_abort("Every step needs at least one attribute.")
   }
   ## sort uniformly by (item ID, step ID):
   ## the IRP, the row order of probs, and the step order of GDINA all follow this order.
   ## without sorting, inputs where "row order != step ID" are silently computed incorrectly.
+  ## (item, step) is unique after the checks above, so this sort is
+  ## deterministic.
+  ## Note that probs is never reordered: its list order is item-id order, which
+  ## the consecutive-id check has already pinned to 1..J, so no permutation of
+  ## probs can be needed.
   Qc <- Qc[order(Qc[, 1L], Qc[, 2L]), , drop = FALSE]
+  ## no dimnames: the stored matrix should not carry labels that a differently
+  ## constructed but otherwise identical Qc would lack
   unname(Qc)
 }
 
@@ -582,15 +722,39 @@ print.ppoly_bank <- function(x, ...) {
 #' At run time only matrix multiplication is needed, two orders of magnitude faster than recomputing each time.
 #' @noRd
 .ppoly_kl_array <- function(probs, K) {
+  ## ---- sizes: L = 2^K patterns, so one J x L x L array ----
+  ## arr[j, d, c] compares the distribution of pattern d with that of pattern
+  ## c, so the last two dimensions are both the pattern axis and the array is
+  ## quadratic in 2^K. This is the dominant cost of building a bank, which is
+  ## why it is paid once here and not inside the selection loop.
   J <- length(probs)
   L <- 2L^K
+  ## zero-filled so every entry holds a valid value from the start; the sweep
+  ## then overwrites all of them, and d == c comes out as exactly 0 because the
+  ## ratio is 1, so that diagonal needs no branch of its own
   arr <- array(0, dim = c(J, L, L))
   for (j in seq_len(J)) {
+    ## column d of P is the whole distribution of pattern d over the scores
+    ## 0..m_j, so one column is all a directed KL comparison needs
     P <- probs[[j]]
+    ## d is the outer loop because d is the distribution that does the
+    ## weighting in KL(alpha_d || alpha_c); writing arr[j, d, ] as one
+    ## contiguous run also keeps memory access local
     for (d in seq_len(L)) {
       pd <- P[, d]
       for (c in seq_len(L)) {
+        ## r is the ratio P(b | d) / P(b | c) for all categories b at once, so
+        ## the sum below runs over b. The division is safe before the guard: a
+        ## zero in P[, c] gives Inf, or NaN when pd is also zero, and those are
+        ## precisely the terms the guard is there to classify.
         r <- pd / P[, c]
+        ## weight by pd, so this is KL(alpha_d || alpha_c) and not the reverse.
+        ## A term with P(b | d) = 0 contributes 0 by convention, which is also
+        ## what stops a 0/0 entry from becoming NaN. A term with P(b | d) > 0
+        ## and P(b | c) = 0 gives log(Inf) = Inf and is meant to stay infinite:
+        ## the selection rules read Inf as a maximal score, so a score that d
+        ## allows and c rules out makes the item maximally informative about
+        ## that pair of patterns.
         arr[j, d, c] <- sum(ifelse(pd > 0 & r > 0, log(r) * pd, 0))
       }
     }
@@ -604,10 +768,16 @@ print.ppoly_bank <- function(x, ...) {
 #' Return a `J x 2^K` matrix. Both GDI and NDBI use it.
 #' @noRd
 .ppoly_above <- function(probs, max_score) {
+  ## all items share the 2^K columns -- ppoly_bank() checked that -- so the
+  ## width of the result can be taken from the first item
   J <- length(probs)
   out <- matrix(0, J, ncol(probs[[1]]))
   for (j in seq_len(J)) {
     m <- max_score[j]
+    ## row b + 1 holds P(X = b), so dropping row 1 leaves rows for b = 1..m
+    ## and their column sum is P(X >= 1) directly. Summing the tail rather
+    ## than computing 1 - P(X = 0) matches the definition and cannot drift
+    ## slightly negative under rounding.
     out[j, ] <- colSums(probs[[j]][seq_len(m + 1L)[-1L], , drop = FALSE])
   }
   out
@@ -620,11 +790,16 @@ print.ppoly_bank <- function(x, ...) {
 #' Used by score-level accuracy (`ppoly_score_accuracy()`).
 #' @noRd
 .ppoly_esc <- function(probs) {
+  ## same width argument as .ppoly_above(): every item has 2^K columns
   J <- length(probs)
   out <- matrix(0, J, ncol(probs[[1]]))
   for (j in seq_len(J)) {
     P <- probs[[j]]
+    ## row b + 1 corresponds to the score b, so the weight of row r is r - 1
     b <- seq_len(nrow(P)) - 1L            # score 0..m_j
+    ## crossprod(b, P) is sum_b b * P[b, ] for all patterns in one BLAS call
+    ## instead of a per-pattern R loop. as.numeric() drops the 1 x L shape and
+    ## any dimnames so the row can be assigned into a plain matrix.
     out[j, ] <- as.numeric(crossprod(b, P))
   }
   out
@@ -637,15 +812,26 @@ print.ppoly_bank <- function(x, ...) {
 #' then move to the next step; stop at the first incomplete step, and the score equals the number of completed steps.
 #' @noRd
 .ppoly_irp <- function(Qc, K, max_score) {
+  ## one row per item and one column per pattern, matching the bank layout; the
+  ## zero fill already equals the score of a pattern that completes no step
   ks <- cdcat_patterns(K)
   J  <- length(max_score)
   out <- matrix(0L, J, nrow(ks))
   for (j in seq_len(J)) {
+    ## rows of item j are one contiguous block in canonical (item, step) order,
+    ## so row s of qj is step s; that order is what makes "stop at the first
+    ## failure" produce a cumulative score. -(1:2) drops the two id columns.
     rows <- which(Qc[, 1L] == j)
     qj <- Qc[rows, -(1:2), drop = FALSE]
     for (a in seq_len(nrow(ks))) {
       b <- 0L
+      ## sequential rule of Ma and de la Torre (2016): step s is completed only
+      ## if every attribute it measures is mastered. break leaves b at the
+      ## number of leading completed steps, so failing step 2 caps the score at
+      ## 1 whatever steps 3 and later measure.
       for (s in seq_len(nrow(qj))) {
+        ## the validator guarantees at least one 1 per step, so need is never
+        ## empty and all() below is never vacuously TRUE
         need <- which(qj[s, ] == 1L)
         if (all(ks[a, need] == 1L)) b <- b + 1L else break
       }

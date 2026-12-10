@@ -179,43 +179,78 @@
 #' }
 #' @export
 npoly_indices <- function(out, over = 0.2) {
+  ## Only `est`, `administered`, `test_length`, `truth` and `bank$J` are read.
+  ## The per-item curve records are not needed, so a run made with
+  ## `curve = FALSE` is accepted here; only npoly_precision_curve() needs them.
   if (!inherits(out, "npoly_result")) {
     .cdcat_abort("`out` must be an npoly_result.")
   }
+  ## ---- design and exposure indices ----
+  ## N comes from `est`, the matrix every accuracy key is built from; it must
+  ## agree with length(out$administered) for a valid result.
   N <- nrow(out$est)
   J <- out$bank$J
 
+  ## Usage over all N tests: unlist() flattens the per-examinee item lists,
+  ## and tabulate() counts them into a length-J integer vector without names,
+  ## so item position order is preserved and never-used items get 0.
   usage <- tabulate(unlist(out$administered), nbins = J)
+  ## Exposure rate r_j is the share of EXAMINEES who saw item j, not the share
+  ## of administrations: divide by N, never by sum(test_length).
   er    <- usage / N
+  ## Mean test length drives both TOR and chi2. With equal lengths the mean
+  ## exposure is exactly L / J, an identity the details rely on.
   L     <- mean(out$test_length)
 
+  ## The exposure count's element name follows the threshold. all.equal()
+  ## tolerates the floating representation of 0.2, and %02d keeps the
+  ## historical `over_02` label for the default.
   over_nm <- if (isTRUE(all.equal(over, 0.2))) "over_02" else
     sprintf("over_%02d", as.integer(round(over * 100)))
 
   idx <- c(
+    ## One named numeric vector per condition. `over_ph` is only a placeholder:
+    ## names cannot be computed per element inside c(), so it is renamed below.
+    ## Counts end up as doubles because c() unifies the vector to double.
     n                = N,
     items            = J,
     test_length_mean = L,
+    ## sd() is NA for one examinee; the index contract is 0, never NA
     test_length_sd   = if (N > 1L) stats::sd(out$test_length) else 0,
+    ## largest exposure rate over the J items: the most over-exposed item
     exposure_max     = max(er),
+    ## equals L / J by construction, so it carries no extra information
     exposure_mean    = mean(er),
+    ## strict >: an item exactly at the threshold is not counted
     over_ph          = sum(er > over),
+    ## items with zero administrations were never seen by anyone
     unused_items     = sum(usage == 0L),
+    ## approximation, not a probability; NA when the bank is too small
     TOR              = .npoly_tor(er, L, J, N),
+    ## usage balance on rates; NA when L = 0, since the denominator vanishes
     chi2             = .npoly_chi2(er, L, J)
   )
+  ## Replace the placeholder name now that the threshold label is known.
   names(idx)[names(idx) == "over_ph"] <- over_nm
 
+  ## ---- accuracy indices, only when the run carried true patterns ----
   if (!is.null(out$truth)) {
+    ## A pattern is correct only when all K cells match: rowSums() counts the
+    ## matching cells, so compare with K = ncol(est).
     ok_pat <- rowSums(out$est == out$truth) == ncol(out$est)
+    ## Cellwise 0/1 hit matrix, reused for AMR and the per-attribute rates.
     ok_att <- out$est == out$truth
+    ## Each column mean divides that attribute's hit count by N.
     accr <- colMeans(ok_att)
     names(accr) <- paste0("ACCR", seq_along(accr))
+    ## Accuracy keys are appended after the ten design keys, in this order:
+    ## PMR, AMR, then ACCR1..ACCRK.
     idx <- c(idx,
              PMR = mean(ok_pat),
              AMR = mean(ok_att),
              accr)
   }
+  ## Plain named numeric vector; no class attribute is attached.
   idx
 }
 
@@ -339,6 +374,8 @@ npoly_indices <- function(out, over = 0.2) {
 #' }
 #' @export
 npoly_precision_curve <- function(out) {
+  ## Two prerequisites beyond the class: truth supplies the hit records and
+  ## the curve option must have stored them. The checks name the missing one.
   if (!inherits(out, "npoly_result")) {
     .cdcat_abort("`out` must be an npoly_result.")
   }
@@ -348,23 +385,42 @@ npoly_precision_curve <- function(out) {
   if (is.null(out$hit_pattern) || is.null(out$hit_attr)) {
     .cdcat_abort("The result has no per-item records (was `curve = FALSE`?).")
   }
+  ## n_steps is npoly_run()'s alias of test_length; L is the longest test
+  ## actually administered, i.e. the number of valid curve rows.
   n_steps <- out$n_steps
   L <- if (length(n_steps)) max(n_steps) else 0L
+  ## A zero-length run would give a zero-row table, which reads worse than an
+  ## explicit error.
   if (L < 1L) .cdcat_abort("No item was administered.")
+  ## K converts hit_attr, a count of correct attributes, into a proportion.
   K <- ncol(out$est)
 
+  ## ---- one row per reached test length ----
+  ## One data frame per length, rbind()ed at the end: the columns mix integer
+  ## counts and double proportions, so small frames are clearer than a matrix
+  ## and need no column bookkeeping.
   rows <- vector("list", L)
+  ## Every len in 1..L is reached by at least one examinee (whoever has that
+  ## test length reaches all shorter ones), so the table has no all-NA row.
   for (len in seq_len(L)) {
+    ## "Reached length" summary: every examinee with at least `len` items
+    ## contributes the record at column `len`, not their final record. That is
+    ## what makes rows comparable in a variable-length design.
     idx <- which(n_steps >= len)
     rows[[len]] <- data.frame(
       test_length = len,
+      ## non-increasing down the table: the set S_len only shrinks
       n_at_length = length(idx),
+      ## tests that ended exactly here; these counts sum to N
       n_end       = sum(n_steps == len),
+      ## hit_pattern[i, len] is cumulative: accuracy after `len` items
       PMR         = if (length(idx)) mean(out$hit_pattern[idx, len]) else NA_real_,
+      ## mean correct attributes on the same examinees, divided by K
       AMR         = if (length(idx)) mean(out$hit_attr[idx, len]) / K else NA_real_,
       stringsAsFactors = FALSE
     )
   }
+  ## L >= 1, so rows is never NULL; rbind() gives the final row-major table.
   do.call(rbind, rows)
 }
 
@@ -497,6 +553,8 @@ npoly_precision_curve <- function(out) {
 #' }
 #' @export
 npoly_score_accuracy <- function(out) {
+  ## `truth` is required as the marker of a simulation condition, even though
+  ## the true patterns themselves are not used in any of the arithmetic.
   if (!inherits(out, "npoly_result")) {
     .cdcat_abort("`out` must be an npoly_result.")
   }
@@ -504,11 +562,18 @@ npoly_score_accuracy <- function(out) {
     .cdcat_abort("The result has no `truth`.")
   }
   bank <- out$bank
+  ## ---- observed total over the administered items ----
   ## total observed score of the administered items (true score)
+  ## responses[[i]] holds only the items of administered[[i]], in the same
+  ## order, so its sum is the score over A_i, not over the whole bank.
   true_total <- vapply(seq_len(nrow(out$est)), function(i)
     sum(out$responses[[i]]), numeric(1))
 
+  ## ---- predicted total at the estimated pattern ----
   ## estimated total score: matched to the item selection method
+  ## GMD_NDI ranks through the calibrated weighted response (esc), continuous
+  ## in [0, m_j]; MD_NDI and RANDOM rank through the 0/1 ideal scores (irp).
+  ## The predicted total must use the same scale as the selection rule.
   ref <- if (identical(toupper(out$selection), "GMD_NDI")) {
     if (is.null(bank$esc)) {
       .cdcat_abort("GMD_NDI score accuracy requires `esc`; run the calibration first.")
@@ -517,16 +582,27 @@ npoly_score_accuracy <- function(out) {
   } else {
     bank$irp
   }
+  ## Map each estimated pattern to its column of ref; bank$patterns is the
+  ## authority for that column order.
   est_idx <- .npoly_rows_of(bank, out$est)
+  ## ref[administered[[i]], est_idx[i]] is two-vector matrix indexing: the
+  ## rows are the answered items and the single column index is recycled down
+  ## them, giving one ideal score per answered item.
   est_total <- vapply(seq_len(nrow(out$est)), function(i)
     sum(ref[out$administered[[i]], est_idx[i]]), numeric(1))
 
+  ## ---- comparison ----
+  ## Signed errors are predicted minus observed; a positive mean error means
+  ## the estimated pattern over-predicts the total.
   err <- est_total - true_total
+  ## Six keys, fixed order. Correlation needs both sides to vary: sd() == 0
+  ## would make cor() NA with a warning, so it is replaced by an explicit NA.
   c(n         = length(err),
     true_mean = mean(true_total),
     est_mean  = mean(est_total),
     cor       = if (stats::sd(est_total) > 0 && stats::sd(true_total) > 0)
                   stats::cor(est_total, true_total) else NA_real_,
+    ## same units as the totals; rmse >= mae always
     mae       = mean(abs(err)),
     rmse      = sqrt(mean(err^2)))
 }
@@ -538,7 +614,11 @@ npoly_score_accuracy <- function(out) {
 #' @noRd
 .npoly_tor <- function(er, L, J, N) {
   ## S_r^2 is the **across-item** variance of exposure rates: needs only J >= 2, independent of N
+  ## Fewer than 2L items leave the J rates too little information about how
+  ## often two tests share an item, so the approximation is withheld as NA.
   if (J < 2L) return(NA_real_)
+  ## J / L rescales the across-item variance (denominator J - 1) to a per-pair
+  ## overlap; L / J is the overlap expected under perfect balance.
   (J / L) * stats::var(er) + L / J
 }
 
@@ -546,8 +626,13 @@ npoly_score_accuracy <- function(out) {
 #' Chi-square of exposure rates
 #' @noRd
 .npoly_chi2 <- function(er, L, J) {
+  ## Under perfect balance every item has rate L / J, which is also the mean
+  ## of er; using L / J avoids a second reduction over the rates.
   rbar <- L / J
+  ## rbar = 0 means nothing was administered: the statistic is undefined, not
+  ## zero, because its denominator would vanish.
   if (rbar <= 0) return(NA_real_)
+  ## Sum of squared relative deviations over the J items; smaller is flatter.
   sum((er - rbar)^2 / rbar)
 }
 
@@ -555,9 +640,14 @@ npoly_score_accuracy <- function(out) {
 #' Map every row of a pattern matrix to its row in `bank$patterns`
 #' @noRd
 .npoly_rows_of <- function(bank, mat) {
+  ## bank$patterns is the 2^K x K authority for the column order of irp and
+  ## esc, so every pattern is located by its row in that table. Collapsing
+  ## rows to strings lets one match() handle all patterns at once.
   key  <- .cdcat_pattern_key(bank$patterns)
   mkey <- .cdcat_pattern_key(unname(mat))
   idx  <- match(mkey, key)
+  ## est comes from the same table, so a miss means a malformed result or a
+  ## pattern of the wrong width; fail loudly instead of indexing with NA.
   if (anyNA(idx)) {
     .cdcat_abort("Some patterns are not in the bank's pattern table.")
   }
