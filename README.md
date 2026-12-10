@@ -1,5 +1,7 @@
 # polycdcat
 
+[![R-CMD-check](https://github.com/LiJunjie20261210/polycdcat/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/LiJunjie20261210/polycdcat/actions/workflows/R-CMD-check.yaml)
+
 `polycdcat` is an R package for **polytomous** cognitive diagnostic computerized
 adaptive testing (CD-CAT).
 
@@ -23,14 +25,14 @@ whitelist and fails on any cross-module reference.
 ## Installation
 
 ```r
-# From the source directory
+# development version from GitHub
+remotes::install_github("LiJunjie20261210/polycdcat")
+
+# from a local source directory
 install.packages("local::.", repos = NULL, type = "source")
 # or
 pak::pkg_install("local::.")
 ```
-
-The only hard dependencies are `GDINA` (attribute pattern tables and response
-simulation) and `stats`.
 
 ## Minimal example
 
