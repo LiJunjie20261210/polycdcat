@@ -26,14 +26,18 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          # macos-13 is an Intel x86_64 runner. macos-latest currently points at
-          # macos-14 (Apple Silicon), whose queue on free plans regularly times
-          # out after ~15 minutes; macos-13 is usually easier to obtain.
-          - {os: macos-13,       r: 'release'}
+          # No macOS runner here: on a free plan the macOS queue regularly times
+          # out before the job is picked up, which leaves every run permanently
+          # "queued" and hides the result of the other platforms. CRAN runs its
+          # own macOS check, and this package is pure R with no compiled code.
           - {os: windows-latest, r: 'release'}
           - {os: ubuntu-latest,  r: 'devel', http-user-agent: 'release'}
           - {os: ubuntu-latest,  r: 'release'}
           - {os: ubuntu-latest,  r: 'oldrel-1'}
+
+    # A job that never gets a runner would otherwise hang for hours; fail it
+    # after this many minutes so the run still reports a result.
+    timeout-minutes: 60
 
     env:
       GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
