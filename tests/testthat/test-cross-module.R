@@ -83,3 +83,11 @@ test_that("四个模块的 as.data.frame 列结构一致", {
   expect_identical(tail(ns$npoly, 2L), c("estimate_frame", "dist_level"))
   expect_length(ns$npoly, 14L)
 })
+
+test_that("the two dichotomous modules build the same probability design", {
+  ## p01_gen_Q() and n01_gen_Q() share one probability construction, so the same
+  ## arguments must give the same matrix; their count designs are module-specific
+  a <- p01_gen_Q(K = 5, J = 60, p_attr = 0.3, seed = 31)
+  b <- n01_gen_Q(K = 5, J = 60, p_attr = 0.3, seed = 31)
+  expect_identical(unname(a), unname(b))
+})

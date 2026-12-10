@@ -79,20 +79,39 @@
 #'   draw, which reproduces the whole matrix. The seed is consumed here, so the
 #'   call advances the stream for everything that follows in the same session.
 #'
+#' @param p_attr Optional probability that an item measures a given attribute,
+#'   a single number in `(0, 1)`. When supplied, the design switches from
+#'   "counts" to "probability": every free row draws its attribute set with
+#'   \eqn{K} independent Bernoulli(\code{p_attr}) trials instead of taking a
+#'   fixed number of attributes. `NULL` (default) keeps the count design. It
+#'   cannot be combined with `prop_att` (supplying both is an error), because
+#'   the two decide the same thing in different ways. This mirrors the
+#'   `p_attr` argument of the polytomous modules, so a dichotomous and a
+#'   polytomous design can be built with the same construction.
+#' @param max_attempts Redraw budget used only in probability mode, a positive
+#'   whole number, default `20`. A draw that comes out empty is redrawn up to
+#'   this many times; if it is still empty the item falls back to a single
+#'   uniformly chosen attribute, which is counted in the `"n_fallback"`
+#'   attribute of the result. Larger values cost time only.
+#'
 #' @return An integer matrix with `J` rows and `K` columns:
 #'   \describe{
 #'     \item{entries}{0/1, where `1` means the item measures the attribute.
-#'       Every row holds at least one `1` and at most `min(3, K)` of them, so no
-#'       item measures nothing.}
+#'       Every row holds at least one `1`; in the count design at most
+#'       `min(3, K)` of them, in probability mode up to `K`. No item measures
+#'       nothing.}
 #'     \item{`colnames`}{`"A1"`, ..., `"AK"`, in attribute order. There are no
-#'       row names and no other attributes.}
-#'     \item{rows}{non-decreasing number of measured attributes: the identity
-#'       block first (when `qid = TRUE`), then the remaining single-attribute
-#'       items, then the two-attribute ones, then the three-attribute ones, so
-#'       `rowSums()` of the result is non-decreasing and `table(rowSums())` reads
-#'       the allocation off directly.}
+#'       row names.}
+#'     \item{rows}{count design only: non-decreasing number of measured
+#'       attributes, the identity block first (when `qid = TRUE`), then the
+#'       remaining single-attribute items, then the two- and three-attribute
+#'       ones, so `table(rowSums())` reads the allocation off directly. In
+#'       probability mode the sizes are random and no ordering is imposed.}
 #'     \item{columns}{at least one `1` in every column, that is, every attribute
 #'       is measured by at least one item.}
+#'     \item{`"n_fallback"` attribute}{probability mode only: how many items
+#'       needed the last-resort single-attribute fallback. Always `0` for a
+#'       sensible `p_attr`; a large value means `p_attr` is too small.}
 #'   }
 #'   It is a plain integer matrix, not a `p01_bank`: it carries neither item
 #'   parameters nor response probabilities, and no print method.
@@ -114,6 +133,22 @@
 #' fixed by `K`, `J`, `prop_att` and `qid`, so two designs with the same
 #' arguments differ only in which attributes land in which row, and not at all
 #' when `seed` is the same. Nothing here is estimated, and no data are involved.
+#'
+#' \strong{Probability mode.} With `p_attr` the item sizes are no longer fixed:
+#' row `j` draws \eqn{A_j} with \eqn{K} independent Bernoulli trials of
+#' probability \code{p_attr}, conditioning on \eqn{|A_j| \ge 1}. The size is
+#' therefore \eqn{n_j \sim \mathrm{Binomial}(K, p)} truncated at 1, with
+#' \deqn{E[n_j] = \frac{Kp}{1 - (1-p)^K},}
+#' and the share of single-attribute items grows sharply as `p` falls: at
+#' \eqn{K = 5}, \eqn{p = 0.2} about 61\% of the items measure one attribute,
+#' against \eqn{K/J} for the count design. Use \eqn{p \approx 0.42} at
+#' \eqn{K = 5} to reproduce the density of the default count design. Unlike the
+#' count design, probability mode imposes no ordering on the rows and no cap of
+#' three attributes per item. The identity block is still pinned when
+#' `qid = TRUE`, so the start-up rules keep a guaranteed single-attribute item
+#' per attribute. The same construction is used by the dichotomous
+#' nonparametric module and by the polytomous generators, so the four modules
+#' can be given one density.
 #'
 #' \strong{The last-resort repair.} After the draw, any attribute column that is
 #' still all zero receives a `1` in one uniformly chosen row. The repair keeps
@@ -182,6 +217,15 @@
 #'          error = function(e) conditionMessage(e))
 #' ## "`prop_att[1]` must be at least K when `qid = TRUE`."
 #'
+#' ## ---- 5) probability mode: the design follows p_attr, not fixed counts
+#' P <- p01_gen_Q(K = 5, J = 300, p_attr = 0.2, seed = 9)
+#' dim(P)                        # 300 5
+#' table(rowSums(P))             # most items measure a single attribute
+#' colSums(P)                    # every attribute is still measured
+#' attr(P, "n_fallback")         # 0: no item needed the single-attribute fallback
+#' ## a larger p_attr brings the density back towards the count design
+#' table(rowSums(p01_gen_Q(K = 5, J = 300, p_attr = 0.42, seed = 9)))
+#'
 #' \donttest{
 #' ## ---- 4) a bank-sized design
 #' big <- p01_gen_Q(K = 5, J = 300, seed = 7)
@@ -189,12 +233,62 @@
 #' table(rowSums(big))           # 5 147 148
 #' }
 #' @export
-p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL) {
+p01_gen_Q <- function(K, J, prop_att = NULL, qid = TRUE, seed = NULL,
+                      p_attr = NULL, max_attempts = 20L) {
   K <- .p01_check_count(K, "K")
   J <- .p01_check_count(J, "J")
   if (J < K) .cdcat_abort("There are fewer items (", J, ") than attributes (", K, ").")
   if (!is.null(seed)) set.seed(seed)
 
+  ## ---------------------------------------------------------------- mode P
+  ## probability mode: every free row draws its attribute set with K Bernoulli
+  ## trials, the same construction the polytomous modules and n01_gen_Q() use
+  if (!is.null(p_attr)) {
+    if (!is.null(prop_att)) {
+      .cdcat_abort("Supply either `prop_att` or `p_attr`, not both.")
+    }
+    if (!is.numeric(p_attr) || length(p_attr) != 1L || is.na(p_attr) ||
+        p_attr <= 0 || p_attr >= 1) {
+      .cdcat_abort("`p_attr` must be a single number in (0, 1).")
+    }
+    max_attempts <- .p01_check_count(max_attempts, "max_attempts")
+    qid <- isTRUE(qid)
+
+    Q <- matrix(0L, J, K)
+    idx <- 0L
+    if (qid) {
+      for (k in seq_len(K)) {
+        idx <- idx + 1L
+        Q[idx, k] <- 1L
+      }
+    }
+    n_fallback <- 0L
+    for (i in seq_len(J - idx)) {
+      idx <- idx + 1L
+      drawn <- NULL
+      for (attempt in seq_len(max_attempts)) {
+        cand <- stats::rbinom(K, 1L, p_attr)
+        if (sum(cand) >= 1L) {
+          drawn <- cand
+          break
+        }
+      }
+      if (is.null(drawn)) {
+        drawn <- integer(K)
+        drawn[sample.int(K, 1L)] <- 1L
+        n_fallback <- n_fallback + 1L
+      }
+      Q[idx, ] <- drawn
+    }
+    for (k in seq_len(K)) {
+      if (!any(Q[, k] == 1L)) Q[sample.int(J, 1L), k] <- 1L
+    }
+    colnames(Q) <- paste0("A", seq_len(K))
+    attr(Q, "n_fallback") <- n_fallback
+    return(Q)
+  }
+
+  ## ---------------------------------------------------------------- mode C
   ##    How many items measure 1 / 2 / 3 attributes. prop_att cannot be longer
   ##    than K: with K = 1 there is only "one attribute", with K = 2 only
   ##    "one / two", and K >= 3 has the third group.

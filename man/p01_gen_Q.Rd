@@ -4,7 +4,15 @@
 \alias{p01_gen_Q}
 \title{Generate a 0/1 Q-matrix for a dichotomous CD-CAT}
 \usage{
-p01_gen_Q(K, J, prop_att = NULL, qid = TRUE, seed = NULL)
+p01_gen_Q(
+  K,
+  J,
+  prop_att = NULL,
+  qid = TRUE,
+  seed = NULL,
+  p_attr = NULL,
+  max_attempts = 20L
+)
 }
 \arguments{
 \item{K}{Number of attributes, that is, the number of columns. A single
@@ -52,22 +60,42 @@ as \code{FALSE} / \code{TRUE}.}
 so two calls differ; a single integer is passed to \code{\link[=set.seed]{set.seed()}} before any
 draw, which reproduces the whole matrix. The seed is consumed here, so the
 call advances the stream for everything that follows in the same session.}
+
+\item{p_attr}{Optional probability that an item measures a given attribute,
+a single number in \verb{(0, 1)}. When supplied, the design switches from
+"counts" to "probability": every free row draws its attribute set with
+\eqn{K} independent Bernoulli(\code{p_attr}) trials instead of taking a
+fixed number of attributes. \code{NULL} (default) keeps the count design. It
+cannot be combined with \code{prop_att} (supplying both is an error), because
+the two decide the same thing in different ways. This mirrors the
+\code{p_attr} argument of the polytomous modules, so a dichotomous and a
+polytomous design can be built with the same construction.}
+
+\item{max_attempts}{Redraw budget used only in probability mode, a positive
+whole number, default \code{20}. A draw that comes out empty is redrawn up to
+this many times; if it is still empty the item falls back to a single
+uniformly chosen attribute, which is counted in the \code{"n_fallback"}
+attribute of the result. Larger values cost time only.}
 }
 \value{
 An integer matrix with \code{J} rows and \code{K} columns:
 \describe{
 \item{entries}{0/1, where \code{1} means the item measures the attribute.
-Every row holds at least one \code{1} and at most \code{min(3, K)} of them, so no
-item measures nothing.}
+Every row holds at least one \code{1}; in the count design at most
+\code{min(3, K)} of them, in probability mode up to \code{K}. No item measures
+nothing.}
 \item{\code{colnames}}{\code{"A1"}, ..., \code{"AK"}, in attribute order. There are no
-row names and no other attributes.}
-\item{rows}{non-decreasing number of measured attributes: the identity
-block first (when \code{qid = TRUE}), then the remaining single-attribute
-items, then the two-attribute ones, then the three-attribute ones, so
-\code{rowSums()} of the result is non-decreasing and \code{table(rowSums())} reads
-the allocation off directly.}
+row names.}
+\item{rows}{count design only: non-decreasing number of measured
+attributes, the identity block first (when \code{qid = TRUE}), then the
+remaining single-attribute items, then the two- and three-attribute
+ones, so \code{table(rowSums())} reads the allocation off directly. In
+probability mode the sizes are random and no ordering is imposed.}
 \item{columns}{at least one \code{1} in every column, that is, every attribute
 is measured by at least one item.}
+\item{\code{"n_fallback"} attribute}{probability mode only: how many items
+needed the last-resort single-attribute fallback. Always \code{0} for a
+sensible \code{p_attr}; a large value means \code{p_attr} is too small.}
 }
 It is a plain integer matrix, not a \code{p01_bank}: it carries neither item
 parameters nor response probabilities, and no print method.
@@ -103,6 +131,22 @@ The row count, the column names, the group sizes and the ordering rule are
 fixed by \code{K}, \code{J}, \code{prop_att} and \code{qid}, so two designs with the same
 arguments differ only in which attributes land in which row, and not at all
 when \code{seed} is the same. Nothing here is estimated, and no data are involved.
+
+\strong{Probability mode.} With \code{p_attr} the item sizes are no longer fixed:
+row \code{j} draws \eqn{A_j} with \eqn{K} independent Bernoulli trials of
+probability \code{p_attr}, conditioning on \eqn{|A_j| \ge 1}. The size is
+therefore \eqn{n_j \sim \mathrm{Binomial}(K, p)} truncated at 1, with
+\deqn{E[n_j] = \frac{Kp}{1 - (1-p)^K},}
+and the share of single-attribute items grows sharply as \code{p} falls: at
+\eqn{K = 5}, \eqn{p = 0.2} about 61\\% of the items measure one attribute,
+against \eqn{K/J} for the count design. Use \eqn{p \approx 0.42} at
+\eqn{K = 5} to reproduce the density of the default count design. Unlike the
+count design, probability mode imposes no ordering on the rows and no cap of
+three attributes per item. The identity block is still pinned when
+\code{qid = TRUE}, so the start-up rules keep a guaranteed single-attribute item
+per attribute. The same construction is used by the dichotomous
+nonparametric module and by the polytomous generators, so the four modules
+can be given one density.
 
 \strong{The last-resort repair.} After the draw, any attribute column that is
 still all zero receives a \code{1} in one uniformly chosen row. The repair keeps
@@ -160,6 +204,15 @@ tryCatch(p01_gen_Q(K = 2, J = 10, prop_att = c(1, 2), seed = 7),
 tryCatch(p01_gen_Q(K = 3, J = 10, prop_att = c(2, 8), seed = 8),
          error = function(e) conditionMessage(e))
 ## "`prop_att[1]` must be at least K when `qid = TRUE`."
+
+## ---- 5) probability mode: the design follows p_attr, not fixed counts
+P <- p01_gen_Q(K = 5, J = 300, p_attr = 0.2, seed = 9)
+dim(P)                        # 300 5
+table(rowSums(P))             # most items measure a single attribute
+colSums(P)                    # every attribute is still measured
+attr(P, "n_fallback")         # 0: no item needed the single-attribute fallback
+## a larger p_attr brings the density back towards the count design
+table(rowSums(p01_gen_Q(K = 5, J = 300, p_attr = 0.42, seed = 9)))
 
 \donttest{
 ## ---- 4) a bank-sized design

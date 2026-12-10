@@ -153,3 +153,46 @@ test_that("p01_gen_bank() 校验参数", {
                "must have two columns")
   expect_error(p01_gen_bank(Q3), "Supply one of `gs.parm`")
 })
+
+test_that("p01_gen_Q() probability mode: shape, coverage, reproducibility", {
+  Q <- p01_gen_Q(K = 5, J = 40, p_attr = 0.25, seed = 11)
+  expect_identical(dim(Q), c(40L, 5L))
+  expect_identical(colnames(Q), paste0("A", 1:5))
+  expect_true(all(rowSums(Q) >= 1L))
+  expect_true(all(colSums(Q) >= 1L))
+  expect_true(all(Q %in% c(0L, 1L)))
+  expect_identical(Q, p01_gen_Q(K = 5, J = 40, p_attr = 0.25, seed = 11))
+  expect_false(identical(Q, p01_gen_Q(K = 5, J = 40, p_attr = 0.25, seed = 12)))
+  expect_identical(attr(Q, "n_fallback"), 0L)
+})
+
+test_that("p01_gen_Q() probability mode: qid still pins the identity block", {
+  A <- p01_gen_Q(K = 4, J = 20, p_attr = 0.4, seed = 13)
+  ident <- matrix(0L, 4L, 4L)
+  diag(ident) <- 1L
+  expect_identical(unname(A[1:4, ]), ident)
+  B <- p01_gen_Q(K = 4, J = 20, p_attr = 0.4, qid = FALSE, seed = 13)
+  expect_true(all(rowSums(B) >= 1L))
+  expect_true(any(rowSums(B) == 1L))
+})
+
+test_that("p01_gen_Q() probability mode: larger p_attr means denser items", {
+  mean_att <- function(p) {
+    vapply(1:5,
+           function(s) mean(rowSums(p01_gen_Q(K = 5, J = 200, p_attr = p, seed = s))),
+           numeric(1))
+  }
+  expect_lt(mean(mean_att(0.15)), mean(mean_att(0.50)))
+  Q <- p01_gen_Q(K = 5, J = 200, p_attr = 0.20, seed = 21)
+  expect_gt(mean(rowSums(Q) == 1L), 0.5)
+})
+
+test_that("p01_gen_Q() probability mode validates its arguments", {
+  expect_error(p01_gen_Q(K = 3, J = 10, prop_att = c(3, 7), p_attr = 0.3),
+               "not both")
+  expect_error(p01_gen_Q(K = 3, J = 10, p_attr = 0), "p_attr")
+  expect_error(p01_gen_Q(K = 3, J = 10, p_attr = 1), "p_attr")
+  expect_error(p01_gen_Q(K = 3, J = 10, p_attr = c(0.2, 0.3)), "p_attr")
+  expect_error(p01_gen_Q(K = 3, J = 10, p_attr = 0.3, max_attempts = 0),
+               "max_attempts")
+})
