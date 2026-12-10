@@ -83,16 +83,19 @@ attribute of the result. Larger values cost time only.}
 An integer matrix with \code{J} rows and \code{K} columns:
 \describe{
 \item{entries}{0/1, where \code{1} means the item measures the attribute.
-Every row holds at least one \code{1}, so no item measures nothing; with the
-default allocation no item measures more than three attributes, while an
-explicit \code{prop_att} may go up to \code{K}.}
+Every row holds at least one \code{1}, so no item measures nothing. In the
+count design no item measures more than three attributes under the
+default allocation, while an explicit \code{prop_att} may go up to \code{K}; in
+probability mode an item may measure up to \code{K} attributes.}
 \item{\code{colnames}}{\code{"A1"}, ..., \code{"AK"}, in attribute order. There are no
 row names.}
-\item{rows}{non-decreasing number of measured attributes: the identity
-block first (when \code{qid = TRUE}), then the random single-attribute items,
-then those with two, three, ... attributes in increasing group order, so
-\code{rowSums()} of the result is non-decreasing and \code{table(rowSums())} reads
-the allocation off directly.}
+\item{rows}{count design only: non-decreasing number of measured
+attributes, the identity block first (when \code{qid = TRUE}), then the
+random single-attribute items, then those with two, three, ...
+attributes in increasing group order, so \code{rowSums()} of the result is
+non-decreasing and \code{table(rowSums())} reads the allocation off
+directly. In probability mode the sizes are random and no ordering is
+imposed.}
 \item{columns}{at least one \code{1} in every column, that is, every attribute
 is measured by at least one item.}
 \item{\code{"n_fallback"} attribute}{probability mode only: how many items

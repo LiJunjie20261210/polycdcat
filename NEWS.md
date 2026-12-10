@@ -1,20 +1,21 @@
 # polycdcat 0.5.0 (polytomous nonparametric module npoly; audit revisions for ppoly)
 
 ## New in this version
+
+- `n01_gen_Q()` and `p01_gen_Q()` gained a **probability mode**: `p_attr`
+  draws each item's attribute set with `K` independent Bernoulli trials, the
+  same construction the polytomous modules use for `Qc`, instead of the fixed
+  counts of `prop_att`. `p_attr = NULL` (default) keeps the old behaviour bit
+  for bit, so no existing result changes. `max_attempts` bounds the redraws for
+  empty draws and the number of fallbacks is stored in the `"n_fallback"`
+  attribute. At `K = 5`, `p_attr = 0.2` produces about 61% single-attribute
+  items; `p_attr = 0.42` reproduces the density of the default count design.
+  The two dichotomous modules share the construction, so the same arguments and
+  seed give the same matrix.
 - Code comments in the core files (`*-run.R`, `*-bank.R`, `*-select.R`,
   `*-utils.R`) were expanded from 20% to 40% of the code lines, so the
   implementation can be read without reverse engineering the formulas; no
   executable line changed.
-
-
-- `n01_gen_Q()` gained a **probability mode**: `p_attr` draws each item's
-  attribute set with `K` independent Bernoulli trials, the same construction the
-  polytomous modules use for `Qc`, instead of the fixed counts of `prop_att`.
-  `p_attr = NULL` (default) keeps the old behaviour bit for bit, so no existing
-  result changes. `max_attempts` bounds the redraws for empty draws and the
-  number of fallbacks is stored in the `"n_fallback"` attribute.
-  At `K = 5`, `p_attr = 0.2` produces about 61% single-attribute items;
-  `p_attr = 0.42` reproduces the density of the default count design.
 
 ## New module
 

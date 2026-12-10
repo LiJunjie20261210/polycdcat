@@ -88,16 +88,19 @@
 #' @return An integer matrix with `J` rows and `K` columns:
 #'   \describe{
 #'     \item{entries}{0/1, where `1` means the item measures the attribute.
-#'       Every row holds at least one `1`, so no item measures nothing; with the
-#'       default allocation no item measures more than three attributes, while an
-#'       explicit `prop_att` may go up to `K`.}
+#'       Every row holds at least one `1`, so no item measures nothing. In the
+#'       count design no item measures more than three attributes under the
+#'       default allocation, while an explicit `prop_att` may go up to `K`; in
+#'       probability mode an item may measure up to `K` attributes.}
 #'     \item{`colnames`}{`"A1"`, ..., `"AK"`, in attribute order. There are no
 #'       row names.}
-#'     \item{rows}{non-decreasing number of measured attributes: the identity
-#'       block first (when `qid = TRUE`), then the random single-attribute items,
-#'       then those with two, three, ... attributes in increasing group order, so
-#'       `rowSums()` of the result is non-decreasing and `table(rowSums())` reads
-#'       the allocation off directly.}
+#'     \item{rows}{count design only: non-decreasing number of measured
+#'       attributes, the identity block first (when `qid = TRUE`), then the
+#'       random single-attribute items, then those with two, three, ...
+#'       attributes in increasing group order, so `rowSums()` of the result is
+#'       non-decreasing and `table(rowSums())` reads the allocation off
+#'       directly. In probability mode the sizes are random and no ordering is
+#'       imposed.}
 #'     \item{columns}{at least one `1` in every column, that is, every attribute
 #'       is measured by at least one item.}
 #'     \item{`"n_fallback"` attribute}{probability mode only: how many items
