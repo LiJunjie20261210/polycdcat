@@ -16,13 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  # Do not cancel an in-flight run: the Ubuntu R-devel job needs ~40 minutes
-  # to compile its dependencies from source, and cancelling it means waiting
-  # all over again.
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   R-CMD-check:
     runs-on: ${{ matrix.config.os }}
