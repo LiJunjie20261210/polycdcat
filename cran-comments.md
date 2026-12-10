@@ -74,6 +74,18 @@ the existing CRAN package `cdcat`; the two have separate code bases, separate
 maintainers' code paths and no shared history. The prefix `polycdcat` reflects
 the focus on polytomously scored items.
 
+## Source code and bug reports
+
+The complete source is publicly available at
+
+- <https://github.com/LiJunjie20261210/polycdcat>
+
+`URL` and `BugReports` in `DESCRIPTION` point there, and the repository carries
+the full Git history as well as the research scripts and notes behind the
+vignettes. Those scripts and notes are deliberately **not** part of the package
+tarball (they are listed in `.Rbuildignore`); the tarball contains only the
+package itself.
+
 ## Downstream dependencies
 
 There are currently no downstream dependencies for this package (new
