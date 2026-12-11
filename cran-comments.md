@@ -25,24 +25,29 @@ everything the package itself controls (code, documentation, examples,
 `_R_CHECK_DONTTEST_EXAMPLES_=true` was set, so all `\donttest{}` examples are
 executed as well, not just the fast ones.
 
-> TODO after uploading: replace this block with the win-builder output
-> (R-release and R-devel) once `devtools::check_win_release()` and
-> `devtools::check_win_devel()` have been run.
+win-builder was not used; the package was instead checked on CRAN-like platforms
+through GitHub Actions (see "Test environments" below). That covers Windows and
+Linux on R-release, R-oldrel-1 and R-devel, all with `--as-cran` and
+`_R_CHECK_DONTTEST_EXAMPLES_=true`.
+
+CI record: <https://github.com/LiJunjie20261210/polycdcat/actions/runs/48621007609>
 
 ## Test environments
 
 | Platform | R version | Result |
 |---|---|---|
 | Local: Windows 11 x64 | 4.5.2 | OK (0/0/0) |
-| win-builder R-release | TODO | TODO |
-| win-builder R-devel | TODO | TODO |
+| GitHub Actions: Windows | release | OK |
+| GitHub Actions: Ubuntu | release | OK |
+| GitHub Actions: Ubuntu | oldrel-1 | OK |
+| GitHub Actions: Ubuntu | devel | OK |
 
 ## Package contents
 
 - 114 exported functions in four independent modules (`p01_`, `n01_`, `ppoly_`,
   `npoly_`); a module-boundary checker (`tools/check-modules.R`) runs as part of
   the test suite and fails if one module references another.
-- 133 Rd pages, 4 vignettes, 2 551 unit-test assertions in 46 test files.
+- 133 Rd pages, 4 vignettes, 2 588 unit-test assertions in 46 test files.
 - Source files are pure ASCII; `Language: en-US` and `inst/WORDLIST` are
   provided, and `spelling::spell_check_package()` returns no words.
 - No compiled code, no `data/`, no `inst/extdata`.
@@ -97,7 +102,7 @@ submission).
 |---|---|
 | `R CMD check --as-cran`, `_R_CHECK_DONTTEST_EXAMPLES_=true` | 0 errors, 0 warnings, 0 notes |
 | `R CMD check` on the built tarball | Status: OK |
-| `testthat` suite | 2 551 assertions, 0 failures |
+| `testthat` suite | 2 588 assertions, 0 failures |
 | `spelling::spell_check_package()` | no words flagged |
 | Non-ASCII characters in `R/`, `man/`, `vignettes/`, `inst/` | none |
 | All 131 Rd examples executed, including `\donttest{}` | no failures |
