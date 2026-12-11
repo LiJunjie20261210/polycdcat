@@ -1,4 +1,4 @@
-# R build artifacts
+﻿# R build artifacts
 *.tar.gz
 *.zip
 *.Rcheck/
@@ -24,3 +24,6 @@ desktop.ini
 .tmp/
 .tmp-*/
 Rplots.pdf
+*.pdf
+/Debian.txt
+/Windows note.txt
