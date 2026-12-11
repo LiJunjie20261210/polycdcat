@@ -1,3 +1,19 @@
+# polycdcat 0.5.1 (CRAN pretest follow-up)
+
+## Fixes required by the CRAN incoming check
+
+- `inst/CITATION` no longer calls `utils::packageDescription()`. That call
+  fails while the package is being checked but not yet installed, and produced
+  "Problems when reading CITATION file: no package 'polycdcat' was found".
+  The file now uses the `meta` object that `utils::readCitationFile()` supplies,
+  so `citation("polycdcat")` works in both situations.
+- The `Description` field was rewritten in plain words so that the CRAN
+  incoming spell check (`aspell`, en_US + en_GB) reports no unknown words.
+  The method acronyms and the author names it used to list now appear only in
+  the help pages, where each is defined.
+
+No code, no examples and no tests changed; the checks were re-run in full.
+
 # polycdcat 0.5.0 (polytomous nonparametric module npoly; audit revisions for ppoly)
 
 ## New in this version

@@ -25,3 +25,9 @@
 ^CRAN-SUBMISSION$
 ^\.github$
 ^\.gitignore$
+^\[
+\.pdf$
+note\.txt$
+^Debian\.txt$
+^polycdcat_0\.5\.0\.tar\.gz$
+^polycdcat_0\.5\.1\.tar\.gz$

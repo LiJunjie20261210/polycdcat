@@ -1,5 +1,8 @@
 ## CITATION for the polycdcat package
-## Read by utils::citation("polycdcat"); keep the Version in DESCRIPTION in sync.
+## Read by utils::citation("polycdcat"). readCitationFile() evaluates this file
+## with an object `meta` in scope (the parsed DESCRIPTION), so use meta$Version
+## rather than packageDescription(): the latter fails while the package is only
+## being checked and not yet installed.
 
 bibentry(
   bibtype = "Manual",
@@ -7,11 +10,8 @@ bibentry(
   title   = "polycdcat: A Toolkit for Cognitive Diagnostic Computerized Adaptive Testing",
   author  = person(given = "Junjie", family = "Li", role = c("aut", "cre")),
   year    = "2026",
-  note    = paste0("R package version ",
-                   as.character(utils::packageDescription("polycdcat", fields = "Version"))),
+  note    = paste0("R package version ", meta$Version),
   textVersion = paste0(
     "Li, J. (2026). polycdcat: A toolkit for cognitive diagnostic computerized ",
-    "adaptive testing (R package version ",
-    as.character(utils::packageDescription("polycdcat", fields = "Version")),
-    ").")
+    "adaptive testing (R package version ", meta$Version, ").")
 )

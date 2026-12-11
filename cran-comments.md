@@ -1,10 +1,30 @@
 # CRAN submission comments
 
+## Resubmission
+
+This is a resubmission of polycdcat 0.5.0, which the automatic pretest returned
+with 1 NOTE on both flavours. Exactly two things changed:
+
+1. `inst/CITATION` no longer calls `utils::packageDescription()`. That call
+   fails while the package is only being checked and not yet installed, which
+   produced "Problems when reading CITATION file: no package 'polycdcat' was
+   found". The file now uses the `meta` object that
+   `utils::readCitationFile()` supplies, so `citation("polycdcat")` works in
+   both situations.
+
+2. The `Description` field was rewritten in plain words so that the incoming
+   spell check (`aspell`, en_US + en_GB) reports no unknown words. The previous
+   text listed method acronyms and author names; those now appear only in the
+   help pages, where each one is defined.
+
+No R code, no examples, no tests and no vignettes changed. All checks below
+were re-run on 0.5.1.
+
 ## Package
 
 - **Name**: polycdcat
-- **Version**: 0.5.0
-- **Submission type**: new package (first submission)
+- **Version**: 0.5.1
+- **Submission type**: new package (second attempt after the pretest)
 - **License**: GPL-3
 
 ## R CMD check results
